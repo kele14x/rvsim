@@ -16,9 +16,10 @@ RISC-V simulator (RV32GC + Sv32 MMU) in Rust, targeting Linux boot. Implements t
 cargo build                  # Build all crates
 cargo test                   # Run unit tests (core + mem)
 cargo clippy                 # Lint
+cargo fmt -- --check         # Format check (run `cargo fmt` to auto-fix)
 ```
 
-For higher-level payloads (riscv-tests, OpenSBI, Linux, etc.), see **README.md**.
+For high-level payloads — riscv-tests, OpenSBI, Linux kernel boot, initramfs, and device tree — see [README.md](README.md).
 
 Boot Linux:
 ```bash
@@ -51,6 +52,8 @@ Cargo workspace with three crates:
 - **tohost protocol** — riscv-tests signal completion by writing to a `tohost` memory address. Value 1 = pass, otherwise `(test_num << 1) | 1` = fail.
 
 ## Pre-Commit Checklist
+
+**Do not create commits automatically.** Only create a commit when the user explicitly asks for one.
 
 Before committing any code change, always run these three checks and fix any issues:
 
