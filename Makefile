@@ -1,19 +1,47 @@
 # Convenience targets for common rvsim workflows.
 # Run `make help` for a list.
 
+# =============================================================================
+# Tool configuration
+# =============================================================================
+
 CARGO        ?= cargo
 CARGO_FLAGS  ?=
 
-RISCV_TESTS_DIR    := tests/riscv-tests-bin
-# Suite prefixes to run under `riscv-tests`. Override on the command line, e.g.
-#   make riscv-tests RISCV_TEST_SUITES='rv32ui-p rv32uc-p'
-RISCV_TEST_SUITES  ?= rv32ui-p rv32um-p rv32ua-p rv32uc-p rv32uf-p rv32ud-p rv32mi-p rv32si-p \
-                       rv32ui-v rv32um-v rv32ua-v rv32uc-v rv32uf-v rv32ud-v
-OPENSBI_ELF        := tests/opensbi-bin/fw_jump.elf
-OPENSBI_DTB        := tests/device-tree-bin/rvsim.dtb
-LINUX_IMAGE        := tests/linux-bin/Image
+# =============================================================================
+# Paths — each component has a source DIR and an output BIN_DIR
+# =============================================================================
 
-.PHONY: help build test clippy fmt check riscv-tests riscv-tests-clean opensbi linux clean
+RISCV_TESTS_DIR      := tests/riscv-tests
+RISCV_TESTS_BIN_DIR  := tests/riscv-tests-bin
+OPENSBI_DIR          := tests/opensbi
+OPENSBI_BIN_DIR      := tests/opensbi-bin
+DEVICE_TREE_DIR      := tests/device-tree
+DEVICE_TREE_BIN_DIR  := tests/device-tree-bin
+LINUX_DIR            := tests/linux
+LINUX_BIN_DIR        := tests/linux-bin
+
+# riscv-tests suite prefixes. Override on the command line, e.g.
+#   make riscv-tests RISCV_TEST_SUITES='rv32ui-p rv32uc-p'
+RISCV_TEST_SUITES    ?= rv32ui-p rv32um-p rv32ua-p rv32uc-p rv32uf-p rv32ud-p \
+                         rv32mi-p rv32si-p rv32ui-v rv32um-v rv32ua-v rv32uc-v \
+                         rv32uf-v rv32ud-v
+
+# Sentinel stamps (placed in bin dirs to avoid rebuild loops)
+RISCV_TESTS_STAMP    := $(RISCV_TESTS_BIN_DIR)/.built
+OPENSBI_STAMP        := $(OPENSBI_BIN_DIR)/.built
+
+# Compiled binaries
+OPENSBI_ELF          := $(OPENSBI_BIN_DIR)/fw_jump.elf
+OPENSBI_DTB          := $(DEVICE_TREE_BIN_DIR)/rvsim.dtb
+LINUX_IMAGE          := $(LINUX_BIN_DIR)/Image
+
+# =============================================================================
+# Targets
+# =============================================================================
+
+.PHONY: help build test clippy fmt check riscv-tests riscv-tests-clean \
+        opensbi opensbi-clean linux clean
 
 help:
 	@echo "Targets:"
@@ -24,7 +52,8 @@ help:
 	@echo "  check              build + test + clippy"
 	@echo "  riscv-tests        Run the full riscv-tests suite (auto-builds on first run)"
 	@echo "  riscv-tests-clean  Remove built test binaries to force a fresh rebuild"
-	@echo "  opensbi            Boot OpenSBI fw_jump.elf with the bundled DTB (release)"
+	@echo "  opensbi            Boot OpenSBI fw_jump.elf (auto-builds on first run)"
+	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
 	@echo "  clean              cargo clean"
 
@@ -42,53 +71,53 @@ fmt:
 
 check: build test clippy
 
-# --- riscv-tests ----------------------------------------------------------
-
-RISCV_TESTS_STAMP := $(RISCV_TESTS_DIR)/.built
+# =============================================================================
+# riscv-tests
+# =============================================================================
 
 # Sentinel file — runs fetch + build once, skipped on subsequent invocations
 # unless riscv-tests-clean was run.
 $(RISCV_TESTS_STAMP):
 	@# Fetch source if not already present (keeps stamp independent of PHONY fetch).
-	@if [ ! -f tests/riscv-tests/configure ]; then \
-		git submodule update --init --recursive --depth 1 tests/riscv-tests; \
+	@if [ ! -f $(RISCV_TESTS_DIR)/configure ]; then \
+		git submodule update --init --recursive --depth 1 $(RISCV_TESTS_DIR); \
 	fi
-	cd tests/riscv-tests && autoconf && ./configure --with-xlen=32
-	$(MAKE) -C tests/riscv-tests
-	@mkdir -p $(RISCV_TESTS_DIR)
-	@cp tests/riscv-tests/isa/rv32ui-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32um-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32ua-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32uc-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32uf-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32ud-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32mi-* $(RISCV_TESTS_DIR)/
-	@cp tests/riscv-tests/isa/rv32si-* $(RISCV_TESTS_DIR)/
+	cd $(RISCV_TESTS_DIR) && autoconf && ./configure --with-xlen=32
+	$(MAKE) -C $(RISCV_TESTS_DIR)
+	@mkdir -p $(RISCV_TESTS_BIN_DIR)
+	@cp $(RISCV_TESTS_DIR)/isa/rv32ui-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32um-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32ua-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32uc-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32uf-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32ud-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32mi-* $(RISCV_TESTS_BIN_DIR)/
+	@cp $(RISCV_TESTS_DIR)/isa/rv32si-* $(RISCV_TESTS_BIN_DIR)/
 	@touch $@
-	@echo "riscv-tests binaries copied to $(RISCV_TESTS_DIR)/"
+	@echo "riscv-tests binaries copied to $(RISCV_TESTS_BIN_DIR)/"
 
 # Remove built artifacts and copied binaries so the next riscv-tests
 # run rebuilds from scratch.
 riscv-tests-clean:
 	@# Clean the riscv-tests build output (isa/ binaries).
-	@if [ -f tests/riscv-tests/Makefile ]; then \
-		$(MAKE) -C tests/riscv-tests clean; \
+	@if [ -f $(RISCV_TESTS_DIR)/Makefile ]; then \
+		$(MAKE) -C $(RISCV_TESTS_DIR) clean; \
 	fi
 	@# Remove autoconf / configure artifacts.
-	@rm -f tests/riscv-tests/Makefile
-	@rm -f tests/riscv-tests/config.status
-	@rm -f tests/riscv-tests/config.log
-	@rm -f tests/riscv-tests/configure
-	@rm -rf tests/riscv-tests/autom4te.cache
+	@rm -f $(RISCV_TESTS_DIR)/Makefile
+	@rm -f $(RISCV_TESTS_DIR)/config.status
+	@rm -f $(RISCV_TESTS_DIR)/config.log
+	@rm -f $(RISCV_TESTS_DIR)/configure
+	@rm -rf $(RISCV_TESTS_DIR)/autom4te.cache
 	@# Remove copied test binaries and sentinel.
-	@rm -f $(RISCV_TESTS_DIR)/rv32ui-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32um-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32ua-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32uc-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32uf-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32ud-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32mi-*
-	@rm -f $(RISCV_TESTS_DIR)/rv32si-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ui-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32um-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ua-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32uc-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32uf-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ud-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32mi-*
+	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32si-*
 	@rm -f $(RISCV_TESTS_STAMP)
 	@echo "riscv-tests cleaned"
 
@@ -99,7 +128,7 @@ riscv-tests: $(RISCV_TESTS_STAMP)
 	@$(CARGO) build --quiet $(CARGO_FLAGS)
 	@pass=0; fail=0; fails=""; \
 	for suite in $(RISCV_TEST_SUITES); do \
-		for f in $(RISCV_TESTS_DIR)/$$suite-*; do \
+		for f in $(RISCV_TESTS_BIN_DIR)/$$suite-*; do \
 			case "$$f" in *.dump|*.bin|*.txt) continue;; esac; \
 			[ -f "$$f" ] || continue; \
 			result=$$($(CARGO) run --quiet $(CARGO_FLAGS) -- "$$f" 2>&1 | tail -1); \
@@ -115,10 +144,41 @@ riscv-tests: $(RISCV_TESTS_STAMP)
 	echo "riscv-tests: PASS=$$pass FAIL=$$fail"; \
 	[ $$fail -eq 0 ]
 
-opensbi:
-	$(CARGO) run --release $(CARGO_FLAGS) -- --dtb $(OPENSBI_DTB) $(OPENSBI_ELF)
+# =============================================================================
+# OpenSBI
+# =============================================================================
 
-linux:
+# Sentinel file — builds OpenSBI once, skipped on subsequent invocations
+# unless opensbi-clean was run.
+$(OPENSBI_STAMP):
+	@if [ ! -f $(OPENSBI_DIR)/Makefile ]; then \
+		git submodule update --init --depth 1 $(OPENSBI_DIR); \
+	fi
+	$(MAKE) -C $(OPENSBI_DIR) \
+		CROSS_COMPILE=riscv64-unknown-linux-gnu- \
+		PLATFORM=generic \
+		PLATFORM_RISCV_XLEN=32 \
+		PLATFORM_RISCV_ISA=rv32gc \
+		FW_JUMP_ADDR=0x80400000 \
+		FW_JUMP_FDT_ADDR=0x82200000 \
+		-j$$(nproc)
+	@mkdir -p $(OPENSBI_BIN_DIR)
+	@cp $(OPENSBI_DIR)/build/platform/generic/firmware/fw_jump.elf $(OPENSBI_BIN_DIR)/
+	@touch $@
+	@echo "OpenSBI fw_jump.elf copied to $(OPENSBI_BIN_DIR)/"
+
+opensbi-clean:
+	@if [ -f $(OPENSBI_DIR)/Makefile ]; then \
+		$(MAKE) -C $(OPENSBI_DIR) clean; \
+	fi
+	@rm -f $(OPENSBI_ELF)
+	@rm -f $(OPENSBI_STAMP)
+	@echo "opensbi cleaned"
+
+opensbi: $(OPENSBI_STAMP)
+	$(CARGO) run --release $(CARGO_FLAGS) -- $(OPENSBI_ELF) --dtb $(OPENSBI_DTB)
+
+linux: $(OPENSBI_STAMP)
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(OPENSBI_DTB) \
