@@ -16,6 +16,7 @@ RISCV_TESTS_DIR      := tests/riscv-tests
 RISCV_TESTS_BIN_DIR  := tests/riscv-tests-bin
 OPENSBI_DIR          := tests/opensbi
 OPENSBI_BIN_DIR      := tests/opensbi-bin
+OPENSBI_PAYLOAD_DIR  := tests/opensbi-payload
 DEVICE_TREE_DIR      := tests/device-tree
 DEVICE_TREE_BIN_DIR  := tests/device-tree-bin
 LINUX_DIR            := tests/linux
@@ -33,6 +34,8 @@ OPENSBI_STAMP        := $(OPENSBI_BIN_DIR)/.built
 
 # Compiled binaries
 OPENSBI_ELF          := $(OPENSBI_BIN_DIR)/fw_jump.elf
+OPENSBI_PAYLOAD_ELF  := $(OPENSBI_BIN_DIR)/hello.elf
+OPENSBI_PAYLOAD_BIN  := $(OPENSBI_BIN_DIR)/hello.bin
 DEVICE_TREE_DTB      := $(DEVICE_TREE_BIN_DIR)/rvsim.dtb
 LINUX_IMAGE          := $(LINUX_BIN_DIR)/Image
 
@@ -51,6 +54,7 @@ help:
 	@echo "  clippy             Lint with clippy"
 	@echo "  fmt                Format with rustfmt"
 	@echo "  check              build + test + clippy"
+	@echo "  clean              cargo clean"
 	@echo "  riscv-tests        Run the full riscv-tests suite (auto-builds on first run)"
 	@echo "  riscv-tests-clean  Remove built test binaries to force a fresh rebuild"
 	@echo "  device-tree        Compile device tree blob (auto-builds on first run)"
@@ -58,7 +62,6 @@ help:
 	@echo "  opensbi            Boot OpenSBI fw_jump.elf (auto-builds on first run)"
 	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
-	@echo "  clean              cargo clean"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -76,6 +79,9 @@ fmt:
 	$(CARGO) fmt
 
 check: build test clippy
+
+clean:
+	$(CARGO) clean
 
 # =============================================================================
 # riscv-tests
@@ -102,6 +108,28 @@ $(RISCV_TESTS_STAMP):
 	@touch $@
 	@echo "riscv-tests binaries copied to $(RISCV_TESTS_BIN_DIR)/"
 
+# Run the full riscv-tests suite.  Automatically fetches and builds the test
+# binaries if they haven't been built yet (or after a clean).
+# Exits non-zero if any test failed.
+riscv-tests: build $(RISCV_TESTS_STAMP)
+	@pass=0; fail=0; fails=""; \
+	for suite in $(RISCV_TEST_SUITES); do \
+		for f in $(RISCV_TESTS_BIN_DIR)/$$suite-*; do \
+			case "$$f" in *.dump|*.bin|*.txt) continue;; esac; \
+			[ -f "$$f" ] || continue; \
+			result=$$($(CARGO) run --quiet $(CARGO_FLAGS) -- "$$f" 2>&1 | tail -1); \
+			if [ "$$result" = "PASS" ]; then \
+				pass=$$((pass+1)); \
+			else \
+				fail=$$((fail+1)); \
+				fails="$$fails\n  $$(basename $$f): $$result"; \
+			fi; \
+		done; \
+	done; \
+	if [ $$fail -gt 0 ]; then printf "Failures:$$fails\n"; fi; \
+	echo "riscv-tests: PASS=$$pass FAIL=$$fail"; \
+	[ $$fail -eq 0 ]
+
 # Remove built artifacts and copied binaries so the next riscv-tests
 # run rebuilds from scratch.
 riscv-tests-clean:
@@ -127,28 +155,6 @@ riscv-tests-clean:
 	@rm -f $(RISCV_TESTS_STAMP)
 	@echo "riscv-tests cleaned"
 
-# Run the full riscv-tests suite.  Automatically fetches and builds the test
-# binaries if they haven't been built yet (or after a clean).
-# Exits non-zero if any test failed.
-riscv-tests: build $(RISCV_TESTS_STAMP)
-	@pass=0; fail=0; fails=""; \
-	for suite in $(RISCV_TEST_SUITES); do \
-		for f in $(RISCV_TESTS_BIN_DIR)/$$suite-*; do \
-			case "$$f" in *.dump|*.bin|*.txt) continue;; esac; \
-			[ -f "$$f" ] || continue; \
-			result=$$($(CARGO) run --quiet $(CARGO_FLAGS) -- "$$f" 2>&1 | tail -1); \
-			if [ "$$result" = "PASS" ]; then \
-				pass=$$((pass+1)); \
-			else \
-				fail=$$((fail+1)); \
-				fails="$$fails\n  $$(basename $$f): $$result"; \
-			fi; \
-		done; \
-	done; \
-	if [ $$fail -gt 0 ]; then printf "Failures:$$fails\n"; fi; \
-	echo "riscv-tests: PASS=$$pass FAIL=$$fail"; \
-	[ $$fail -eq 0 ]
-
 # =============================================================================
 # Device tree
 # =============================================================================
@@ -168,8 +174,8 @@ device-tree-clean:
 # OpenSBI
 # =============================================================================
 
-# Sentinel file — builds OpenSBI once, skipped on subsequent invocations
-# unless opensbi-clean was run.
+# Sentinel file — builds OpenSBI and payload once, skipped on subsequent
+# invocations unless opensbi-clean was run.
 $(OPENSBI_STAMP):
 	@if [ ! -f $(OPENSBI_DIR)/Makefile ]; then \
 		git submodule update --init --depth 1 $(OPENSBI_DIR); \
@@ -182,27 +188,35 @@ $(OPENSBI_STAMP):
 		FW_JUMP_ADDR=0x80400000 \
 		FW_JUMP_FDT_ADDR=0x82200000 \
 		-j$$(nproc)
+	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR)
 	@mkdir -p $(OPENSBI_BIN_DIR)
 	@cp $(OPENSBI_DIR)/build/platform/generic/firmware/fw_jump.elf $(OPENSBI_BIN_DIR)/
 	@touch $@
-	@echo "OpenSBI fw_jump.elf copied to $(OPENSBI_BIN_DIR)/"
+	@echo "OpenSBI fw_jump.elf and payload copied to $(OPENSBI_BIN_DIR)/"
+
+opensbi: release-build $(OPENSBI_STAMP) device-tree
+	$(CARGO) run --release $(CARGO_FLAGS) -- \
+		$(OPENSBI_ELF) \
+		--dtb $(DEVICE_TREE_DTB) \
+		--kernel $(OPENSBI_PAYLOAD_BIN)
 
 opensbi-clean:
 	@if [ -f $(OPENSBI_DIR)/Makefile ]; then \
 		$(MAKE) -C $(OPENSBI_DIR) clean; \
 	fi
+	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR) clean
 	@rm -f $(OPENSBI_ELF)
+	@rm -f $(OPENSBI_PAYLOAD_ELF)
+	@rm -f $(OPENSBI_PAYLOAD_BIN)
 	@rm -f $(OPENSBI_STAMP)
 	@echo "opensbi cleaned"
 
-opensbi: release-build $(OPENSBI_STAMP) device-tree
-	$(CARGO) run --release $(CARGO_FLAGS) -- $(OPENSBI_ELF) --dtb $(DEVICE_TREE_DTB)
+# =============================================================================
+# Linux
+# =============================================================================
 
 linux: release-build $(OPENSBI_STAMP) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \
 		--kernel $(LINUX_IMAGE)
-
-clean:
-	$(CARGO) clean
