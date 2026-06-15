@@ -33,25 +33,28 @@ OPENSBI_STAMP        := $(OPENSBI_BIN_DIR)/.built
 
 # Compiled binaries
 OPENSBI_ELF          := $(OPENSBI_BIN_DIR)/fw_jump.elf
-OPENSBI_DTB          := $(DEVICE_TREE_BIN_DIR)/rvsim.dtb
+DEVICE_TREE_DTB      := $(DEVICE_TREE_BIN_DIR)/rvsim.dtb
 LINUX_IMAGE          := $(LINUX_BIN_DIR)/Image
 
 # =============================================================================
 # Targets
 # =============================================================================
 
-.PHONY: help build test clippy fmt check riscv-tests riscv-tests-clean \
-        opensbi opensbi-clean linux clean
+.PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
+        opensbi opensbi-clean device-tree device-tree-clean linux clean
 
 help:
 	@echo "Targets:"
 	@echo "  build              Build all crates (debug)"
+	@echo "  release-build      Build all crates (release)"
 	@echo "  test               Run unit tests"
 	@echo "  clippy             Lint with clippy"
 	@echo "  fmt                Format with rustfmt"
 	@echo "  check              build + test + clippy"
 	@echo "  riscv-tests        Run the full riscv-tests suite (auto-builds on first run)"
 	@echo "  riscv-tests-clean  Remove built test binaries to force a fresh rebuild"
+	@echo "  device-tree        Compile device tree blob (auto-builds on first run)"
+	@echo "  device-tree-clean  Remove compiled device tree blob"
 	@echo "  opensbi            Boot OpenSBI fw_jump.elf (auto-builds on first run)"
 	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
@@ -59,6 +62,9 @@ help:
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
+
+release-build:
+	$(CARGO) build --release --quiet $(CARGO_FLAGS)
 
 test:
 	$(CARGO) test $(CARGO_FLAGS)
@@ -124,8 +130,7 @@ riscv-tests-clean:
 # Run the full riscv-tests suite.  Automatically fetches and builds the test
 # binaries if they haven't been built yet (or after a clean).
 # Exits non-zero if any test failed.
-riscv-tests: $(RISCV_TESTS_STAMP)
-	@$(CARGO) build --quiet $(CARGO_FLAGS)
+riscv-tests: build $(RISCV_TESTS_STAMP)
 	@pass=0; fail=0; fails=""; \
 	for suite in $(RISCV_TEST_SUITES); do \
 		for f in $(RISCV_TESTS_BIN_DIR)/$$suite-*; do \
@@ -143,6 +148,21 @@ riscv-tests: $(RISCV_TESTS_STAMP)
 	if [ $$fail -gt 0 ]; then printf "Failures:$$fails\n"; fi; \
 	echo "riscv-tests: PASS=$$pass FAIL=$$fail"; \
 	[ $$fail -eq 0 ]
+
+# =============================================================================
+# Device tree
+# =============================================================================
+
+# File target — compiled from .dts source via dtc, skipped if up to date.
+$(DEVICE_TREE_DTB): $(DEVICE_TREE_DIR)/rvsim.dts
+	@mkdir -p $(DEVICE_TREE_BIN_DIR)
+	dtc -I dts -O dtb -o $@ $<
+
+device-tree: $(DEVICE_TREE_DTB)
+
+device-tree-clean:
+	@rm -f $(DEVICE_TREE_DTB)
+	@echo "device-tree cleaned"
 
 # =============================================================================
 # OpenSBI
@@ -175,13 +195,13 @@ opensbi-clean:
 	@rm -f $(OPENSBI_STAMP)
 	@echo "opensbi cleaned"
 
-opensbi: $(OPENSBI_STAMP)
-	$(CARGO) run --release $(CARGO_FLAGS) -- $(OPENSBI_ELF) --dtb $(OPENSBI_DTB)
+opensbi: release-build $(OPENSBI_STAMP) device-tree
+	$(CARGO) run --release $(CARGO_FLAGS) -- $(OPENSBI_ELF) --dtb $(DEVICE_TREE_DTB)
 
-linux: $(OPENSBI_STAMP)
+linux: release-build $(OPENSBI_STAMP) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
-		--dtb $(OPENSBI_DTB) \
+		--dtb $(DEVICE_TREE_DTB) \
 		--kernel $(LINUX_IMAGE)
 
 clean:
