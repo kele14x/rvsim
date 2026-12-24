@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -12,7 +12,9 @@ pub const VIRTIO_BLK_BASE: u32 = 0x1000_1000;
 pub const VIRTIO_BLK_SIZE: u32 = 0x1000;
 pub const VIRTIO_BLK_IRQ: u32 = 1;
 const QUEUE_MAX: u32 = 128;
-const FEATURES: u64 = (1 << 32) | (1 << 5);
+const VERSION_1: u64 = 1 << 32;
+const RO: u64 = 1 << 5;
+const FLUSH: u64 = 1 << 9;
 const NEEDS_RESET: u32 = 64;
 
 #[derive(Default)]
@@ -35,6 +37,7 @@ struct Transport {
 pub struct VirtioBlk {
     image: File,
     capacity: u64,
+    read_only: bool,
     transport: Transport,
 }
 
@@ -48,7 +51,15 @@ struct Descriptor {
 
 impl VirtioBlk {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let image = File::open(path)?;
+        Self::open_with_mode(path, true)
+    }
+
+    pub fn open_writable(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_mode(path, false)
+    }
+
+    fn open_with_mode(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
+        let image = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let metadata = image.metadata()?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() % 512 != 0 {
             return Err(io::Error::new(
@@ -59,8 +70,13 @@ impl VirtioBlk {
         Ok(Self {
             image,
             capacity: metadata.len() / 512,
+            read_only,
             transport: Transport::default(),
         })
+    }
+
+    fn features(&self) -> u64 {
+        VERSION_1 | if self.read_only { RO } else { FLUSH }
     }
 
     pub fn interrupt_pending(&self) -> bool {
@@ -78,8 +94,8 @@ impl VirtioBlk {
             0x008 => 2,
             0x00c => 0x5256_534d,
             0x010 => match t.feature_sel {
-                0 => FEATURES as u32,
-                1 => (FEATURES >> 32) as u32,
+                0 => self.features() as u32,
+                1 => (self.features() >> 32) as u32,
                 _ => 0,
             },
             0x034 if t.queue_sel == 0 => QUEUE_MAX,
@@ -120,6 +136,7 @@ impl VirtioBlk {
             }
             return Ok(());
         }
+        let features = self.features();
         let t = &mut self.transport;
         match offset {
             0x014 => t.feature_sel = value,
@@ -140,7 +157,7 @@ impl VirtioBlk {
                     *t = Transport::default();
                 } else {
                     t.status = value | (t.status & NEEDS_RESET);
-                    if t.driver_features & !FEATURES != 0 || t.driver_features & (1 << 32) == 0 {
+                    if t.driver_features & !features != 0 || t.driver_features & VERSION_1 == 0 {
                         t.status &= !8;
                     }
                     if t.status & 8 == 0 {
@@ -259,8 +276,41 @@ impl VirtioBlk {
                         }
                     }
                 }
+                1 if !self.read_only
+                    && !data.is_empty()
+                    && data.iter().all(|d| d.flags & 2 == 0)
+                    && len < u64::from(u32::MAX)
+                    && len.is_multiple_of(512)
+                    && sector <= self.capacity
+                    && len / 512 <= self.capacity - sector =>
+                {
+                    let mut offset = sector * 512;
+                    result = 0;
+                    for d in data {
+                        let bytes = ram.slice(d.addr, d.len as usize)?;
+                        for chunk in bytes.chunks(4096) {
+                            if self.image.write_all_at(chunk, offset).is_err() {
+                                result = 1;
+                                break;
+                            }
+                            offset += chunk.len() as u64;
+                        }
+                        if result != 0 {
+                            break;
+                        }
+                    }
+                }
+                4 if !self.read_only && self.transport.driver_features & FLUSH != 0 => {
+                    if data.is_empty() {
+                        result = u8::from(self.image.sync_all().is_err());
+                    }
+                }
                 8 if len >= 20 && data.iter().all(|d| d.flags & 2 != 0) => {
-                    let id = b"rvsim-read-only-disk";
+                    let id = if self.read_only {
+                        b"rvsim-read-only-disk"
+                    } else {
+                        b"rvsim-writable-disk\0"
+                    };
                     for d in data {
                         let count = (d.len as usize).min(id.len() - written as usize);
                         ram.load(d.addr, &id[written as usize..written as usize + count])?;
@@ -362,16 +412,24 @@ mod tests {
     }
 
     fn fixture() -> (Image, VirtioBlk, FlatMemory) {
+        fixture_with_mode(true)
+    }
+
+    fn fixture_with_mode(read_only: bool) -> (Image, VirtioBlk, FlatMemory) {
         let bytes: Vec<u8> = (0..8192)
             .map(|i| ((i * 37 + 11) ^ (i >> 9)) as u8)
             .collect();
         let image = Image::new(&bytes);
-        let mut device = VirtioBlk::open(&image.0).unwrap();
+        let mut device = if read_only {
+            VirtioBlk::open(&image.0).unwrap()
+        } else {
+            VirtioBlk::open_writable(&image.0).unwrap()
+        };
         let mut ram = FlatMemory::new(0x2000, BASE);
         for (off, value) in [
             (0x070, 3),
             (0x024, 0),
-            (0x020, 32),
+            (0x020, if read_only { RO as u32 } else { FLUSH as u32 }),
             (0x024, 1),
             (0x020, 1),
             (0x070, 11),
@@ -445,6 +503,153 @@ mod tests {
             assert_eq!(ram.read32(USED + 8), Ok(1));
             assert_eq!(ram.read8(DATA), Ok(0));
             assert_eq!(std::fs::read(&image.0).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn writable_features_and_reset_preserve_the_selected_mode() {
+        let (_image, mut device, mut ram) = fixture_with_mode(false);
+        assert_eq!(device.read32(0x010), Ok(FLUSH as u32));
+        assert_eq!(device.transport.driver_features, VERSION_1 | FLUSH);
+        device.write32(0x070, 0, &mut ram).unwrap();
+        assert_eq!(device.read32(0x010), Ok(FLUSH as u32));
+        device.write32(0x024, 1, &mut ram).unwrap();
+        device.write32(0x020, 1, &mut ram).unwrap();
+        device.write32(0x024, 0, &mut ram).unwrap();
+        device.write32(0x020, RO as u32, &mut ram).unwrap();
+        device.write32(0x070, 11, &mut ram).unwrap();
+        assert_eq!(device.read32(0x070).unwrap() & 8, 0);
+        let (_image, device, _ram) = fixture();
+        assert_eq!(device.read32(0x010), Ok(RO as u32));
+    }
+
+    #[test]
+    fn scatter_write_flush_and_reopen_preserve_bytes_and_complete_synchronously() {
+        let (image, mut device, mut ram) = fixture_with_mode(false);
+        let original = std::fs::read(&image.0).unwrap();
+        let payload = [0xa5; 512];
+        ram.load(DATA, &payload).unwrap();
+        ram.write32(HEADER, 1).unwrap();
+        descriptor(&mut ram, 1, u64::from(DATA), 256, 1, 3);
+        descriptor(&mut ram, 3, u64::from(DATA + 256), 256, 1, 2);
+        notify(&mut device, &mut ram);
+        assert_eq!(ram.read8(STATUS), Ok(0));
+        assert_eq!(ram.read16(USED + 2), Ok(1));
+        assert_eq!(ram.read32(USED + 8), Ok(1));
+        assert_eq!(ram.slice(DATA, 512).unwrap(), payload);
+        assert!(device.interrupt_pending());
+        let mut expected = original;
+        expected[7 * 512..8 * 512].copy_from_slice(&payload);
+        assert_eq!(std::fs::read(&image.0).unwrap(), expected);
+        ram.write32(HEADER, 4).unwrap();
+        descriptor(&mut ram, 0, u64::from(HEADER), 16, 1, 2);
+        ram.write8(STATUS, 0xff).unwrap();
+        ram.write16(AVAIL + 6, 0).unwrap();
+        ram.write16(AVAIL + 2, 2).unwrap();
+        notify(&mut device, &mut ram);
+        assert_eq!(ram.read8(STATUS), Ok(0));
+        assert_eq!(ram.read16(USED + 2), Ok(2));
+        assert_eq!(ram.read32(USED + 16), Ok(1));
+        drop(device);
+        let device = VirtioBlk::open(&image.0).unwrap();
+        let mut persisted = [0; 512];
+        device.image.read_exact_at(&mut persisted, 7 * 512).unwrap();
+        assert_eq!(persisted, payload);
+        assert_eq!(device.capacity, 16);
+    }
+
+    #[test]
+    fn writes_larger_than_the_host_chunk_size_are_bounded() {
+        let (image, mut device, ram) = fixture_with_mode(false);
+        let mut larger = FlatMemory::new(0x6000, BASE);
+        larger.load(BASE, ram.slice(BASE, 0x2000).unwrap()).unwrap();
+        let payload: Vec<u8> = (0..8192).map(|index| (index * 17) as u8).collect();
+        larger.load(DATA, &payload).unwrap();
+        larger.write32(HEADER, 1).unwrap();
+        larger.write32(HEADER + 8, 0).unwrap();
+        descriptor(&mut larger, 1, u64::from(DATA), 8192, 1, 2);
+        descriptor(&mut larger, 2, u64::from(BASE + 0x5000), 1, 2, 0);
+        notify(&mut device, &mut larger);
+        assert_eq!(larger.read8(BASE + 0x5000), Ok(0));
+        assert_eq!(larger.read32(USED + 8), Ok(1));
+        assert_eq!(std::fs::read(&image.0).unwrap(), payload);
+    }
+
+    #[test]
+    fn invalid_writes_do_not_modify_the_backing_image() {
+        for case in 0..7 {
+            let (image, mut device, mut ram) = fixture_with_mode(false);
+            let original = std::fs::read(&image.0).unwrap();
+            ram.write32(HEADER, 1).unwrap();
+            descriptor(&mut ram, 1, u64::from(DATA), 512, 1, 2);
+            match case {
+                0 => descriptor(&mut ram, 1, u64::from(DATA), 512, 3, 2),
+                1 => descriptor(&mut ram, 1, u64::from(DATA), 511, 1, 2),
+                2 => ram.write32(HEADER + 8, 16).unwrap(),
+                3 => {
+                    ram.write32(HEADER + 8, u32::MAX).unwrap();
+                    ram.write32(HEADER + 12, u32::MAX).unwrap();
+                }
+                4 => descriptor(&mut ram, 1, u64::from(BASE + 0x1fff), 512, 1, 2),
+                5 => device.image = File::open(&image.0).unwrap(),
+                6 => {
+                    descriptor(&mut ram, 1, u64::from(DATA), 256, 1, 3);
+                    descriptor(&mut ram, 3, u64::from(BASE + 0x1fff), 256, 1, 2);
+                }
+                _ => unreachable!(),
+            }
+            notify(&mut device, &mut ram);
+            if case == 4 || case == 6 {
+                assert_ne!(device.read32(0x070).unwrap() & NEEDS_RESET, 0);
+                assert_eq!(ram.read8(STATUS), Ok(0xff));
+                assert_eq!(ram.read16(USED + 2), Ok(0));
+            } else {
+                assert_eq!(ram.read8(STATUS), Ok(1));
+                assert_eq!(ram.read32(USED + 8), Ok(1));
+            }
+            assert_eq!(std::fs::read(&image.0).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn flush_requires_negotiation_no_data_and_successful_host_sync() {
+        for (case, expected) in [(0, 2), (1, 1), (2, 1), (3, 0)] {
+            let (image, mut device, mut ram) = fixture_with_mode(false);
+            let original = std::fs::read(&image.0).unwrap();
+            ram.write32(HEADER, 4).unwrap();
+            descriptor(&mut ram, 0, u64::from(HEADER), 16, 1, 2);
+            match case {
+                0 => device.transport.driver_features &= !FLUSH,
+                1 => descriptor(&mut ram, 0, u64::from(HEADER), 16, 1, 1),
+                2 => device.image = File::open("/dev/null").unwrap(),
+                3 => {}
+                _ => unreachable!(),
+            }
+            notify(&mut device, &mut ram);
+            assert_eq!(ram.read8(STATUS), Ok(expected), "case {case}");
+            assert_eq!(ram.read32(USED + 8), Ok(1));
+            assert_eq!(std::fs::read(&image.0).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn writable_open_never_creates_or_truncates_images() {
+        let image = Image::new(&[0x5a; 512]);
+        let missing = image.0.with_extension("missing");
+        assert_eq!(
+            VirtioBlk::open_writable(&missing).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!missing.exists());
+        drop(VirtioBlk::open_writable(&image.0).unwrap());
+        assert_eq!(std::fs::read(&image.0).unwrap(), [0x5a; 512]);
+        for size in [0, 511, 513] {
+            let image = Image::new(&vec![0; size]);
+            assert_eq!(
+                VirtioBlk::open_writable(&image.0).err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(std::fs::metadata(&image.0).unwrap().len(), size as u64);
         }
     }
 

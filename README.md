@@ -494,6 +494,42 @@ Override `BUSYBOX_ROOTFS_DIR`, `BUSYBOX_ROOTFS_BINARY`, or
 `BUSYBOX_ROOTFS_DISK` to select separate build outputs; image creation refuses
 to overwrite an existing file. The existing smoke-test targets are unchanged.
 
+### Optional writable disk and reboot persistence
+
+`--disk <path>` still opens the image read-only. Explicitly select
+`--disk-rw <path>` to allow writes; this modifies the host file, so use a
+**disposable copy**, never your original image. Neither option creates or
+truncates an image, and they cannot be combined. Writable mode advertises
+virtio-blk flush support instead of the read-only feature; writes stay within
+the image capacity, and negotiated flush requests synchronize the host file.
+QueueNotify still completes DMA synchronously before the CPU continues.
+The existing smoke modes reject `--disk-rw`.
+
+The separate persistence test reuses the GNU BusyBox disk-root artifacts:
+
+```bash
+make disk-persistence-smoke
+# Or select prebuilt GNU artifacts and the base image:
+make disk-persistence-smoke BUSYBOX_ROOTFS_ARTIFACTS=/path/to/busybox-artifacts \
+    BUSYBOX_ROOTFS_DISK=/path/to/busybox-artifacts/busybox.raw
+```
+
+The harness makes a private temporary disk copy, boots it writable, verifies
+`BLKROGET=0`, remounts `/` writable, writes known bytes, runs `sync`, and
+remounts `/` read-only. It then starts a **fresh simulator process** on the same
+copy in default read-only mode, checking the exact persisted contents,
+`BLKROGET=1`, and disappearance of a tmpfs file. This is a cold reboot test,
+not a guest reset-controller implementation. The rootfs DTB remains unchanged.
+
+The copy is deleted on success, failure, or timeout. Both the original image
+hash and the second-boot copy hash are checked, and serial logs remain at
+`target/disk-persistence.log` on every test outcome. Log paths that alias input
+artifacts, including hard links, are rejected before truncation. Override
+`DISK_PERSISTENCE_TIMEOUT` (120 seconds **per boot**), `DISK_PERSISTENCE_LOG`, or
+`DISK_PERSISTENCE_SIMULATOR` as needed. Prebuilt guests need only Python 3 and
+the native Rust build tools; the original read-only BusyBox launch and existing
+Linux, storage, and rootfs smoke targets are unchanged.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |

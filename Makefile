@@ -67,6 +67,9 @@ BUSYBOX_ROOTFS_DIR     ?= tests/linux-bin/busybox
 BUSYBOX_ROOTFS_BINARY  ?= $(BUSYBOX_ROOTFS_DIR)/busybox
 BUSYBOX_ROOTFS_DISK    ?= $(BUSYBOX_ROOTFS_DIR)/busybox.raw
 BUSYBOX_ROOTFS_ARTIFACTS ?=
+DISK_PERSISTENCE_SIMULATOR ?= target/release/rvsim-cli
+DISK_PERSISTENCE_TIMEOUT ?= 120
+DISK_PERSISTENCE_LOG     ?= target/disk-persistence.log
 
 # =============================================================================
 # Targets
@@ -75,7 +78,8 @@ BUSYBOX_ROOTFS_ARTIFACTS ?=
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-build riscv-tests-clean \
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
         busybox-build linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
-        linux-rootfs-build rootfs-disk rootfs-smoke busybox-rootfs-build busybox-rootfs-disk busybox-rootfs clean
+        linux-rootfs-build rootfs-disk rootfs-smoke busybox-rootfs-build busybox-rootfs-disk busybox-rootfs \
+        disk-persistence-smoke clean
 
 help:
 	@echo "Targets:"
@@ -107,6 +111,7 @@ help:
 	@echo "  busybox-rootfs-build Build static GNU RV32 BusyBox with init and a shell (Linux host)"
 	@echo "  busybox-rootfs-disk Create a separate BusyBox ext4 root filesystem"
 	@echo "  busybox-rootfs     Boot the disk-root kernel into an interactive serial shell (Ctrl-C exits)"
+	@echo "  disk-persistence-smoke Verify writable disk persistence across two boots of a disposable copy"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -262,6 +267,14 @@ busybox-rootfs: release-build
 		--dtb "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/rootfs.dtb,$(ROOTFS_DTB))" \
 		--kernel "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/Image,$(ROOTFS_IMAGE))" \
 		--disk "$(BUSYBOX_ROOTFS_DISK)" --max-cycles 18446744073709551615
+
+disk-persistence-smoke: release-build
+	python3 -I tests/initramfs/disk-persistence.py \
+		--simulator "$(DISK_PERSISTENCE_SIMULATOR)" \
+		--firmware "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+		--dtb "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/rootfs.dtb,$(ROOTFS_DTB))" \
+		--kernel "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/Image,$(ROOTFS_IMAGE))" \
+		--disk "$(BUSYBOX_ROOTFS_DISK)" --timeout "$(DISK_PERSISTENCE_TIMEOUT)" --log "$(DISK_PERSISTENCE_LOG)"
 
 linux-build:
 	@test "$$(uname -s)" = Linux || \

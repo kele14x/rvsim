@@ -165,6 +165,7 @@ struct CliArgs {
     storage_smoke: Option<Duration>,
     rootfs_smoke: Option<Duration>,
     disk_path: Option<String>,
+    disk_writable: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -181,6 +182,7 @@ fn parse_args() -> CliArgs {
     let mut storage_smoke = None;
     let mut rootfs_smoke = None;
     let mut disk_path = None;
+    let mut disk_writable = false;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -289,9 +291,14 @@ fn parse_args() -> CliArgs {
                         }),
                 );
             }
-            "--disk" => {
+            "--disk" | "--disk-rw" => {
+                if disk_path.is_some() {
+                    eprintln!("--disk and --disk-rw accept exactly one disk image");
+                    process::exit(2);
+                }
+                disk_writable = arg == "--disk-rw";
                 disk_path = Some(iter.next().unwrap_or_else(|| {
-                    eprintln!("--disk requires a raw image path");
+                    eprintln!("{arg} requires a raw image path");
                     process::exit(2);
                 }));
             }
@@ -327,6 +334,11 @@ fn parse_args() -> CliArgs {
         eprintln!("--rootfs-smoke is mutually exclusive with other smoke modes");
         process::exit(2);
     }
+    if disk_writable && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
+    {
+        eprintln!("--disk-rw cannot be used with read-only smoke tests");
+        process::exit(2);
+    }
     if storage_smoke.is_some() && disk_path.is_none() {
         eprintln!("--storage-smoke requires --disk");
         process::exit(2);
@@ -350,6 +362,7 @@ fn parse_args() -> CliArgs {
         storage_smoke,
         rootfs_smoke,
         disk_path,
+        disk_writable,
     }
 }
 
@@ -386,6 +399,8 @@ fn print_usage() {
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
     eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
     eprintln!("  --disk <path>         Attach a read-only raw virtio-blk disk image.");
+    eprintln!("  --disk-rw <path>      Attach a writable image; modifies the host file.");
+    eprintln!("                        Use a disposable copy, not your original image.");
     eprintln!("  --storage-smoke <sec> Pass on UART line RVSIM_STORAGE_OK before timeout.");
     eprintln!("  --rootfs-smoke <sec>  Pass on UART line RVSIM_ROOTFS_OK before timeout.");
 }
@@ -514,10 +529,20 @@ fn run(args: CliArgs) -> i32 {
     let uart = Uart::new(serial, rx_queue.clone());
     let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
     if let Some(path) = &args.disk_path {
-        match VirtioBlk::open(path) {
+        let disk = if args.disk_writable {
+            VirtioBlk::open_writable(path)
+        } else {
+            VirtioBlk::open(path)
+        };
+        match disk {
             Ok(disk) => bus.virtio_blk = Some(disk),
             Err(error) => {
-                eprintln!("Failed to open read-only disk {path}: {error}");
+                let mode = if args.disk_writable {
+                    "writable"
+                } else {
+                    "read-only"
+                };
+                eprintln!("Failed to open {mode} disk {path}: {error}");
                 return 1;
             }
         }

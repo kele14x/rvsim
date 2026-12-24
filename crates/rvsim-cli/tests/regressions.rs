@@ -149,6 +149,58 @@ fn fixed_and_pie_tohost_addresses_report_pass() {
 }
 
 #[test]
+fn writable_disks_require_explicit_exclusive_arguments_and_valid_existing_images() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("program.elf", &elf32(0x80000000, false, true, true));
+    let bytes = vec![0x5a; 512];
+    let disk = directory.write("disk.raw", &bytes);
+    let disk_path = disk.to_str().unwrap();
+    for arguments in [
+        vec!["--disk-rw"],
+        vec!["--disk", disk_path, "--disk-rw", disk_path],
+        vec!["--disk-rw", disk_path, "--disk", disk_path],
+        vec!["--disk-rw", disk_path, "--disk-rw", disk_path],
+        vec!["--disk", disk_path, "--disk", disk_path],
+        vec!["--disk-rw", disk_path, "--linux-smoke", "1"],
+        vec!["--disk-rw", disk_path, "--storage-smoke", "1"],
+        vec!["--disk-rw", disk_path, "--rootfs-smoke", "1"],
+    ] {
+        let output = simulator(&firmware).args(&arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+    }
+    for option in ["--disk", "--disk-rw"] {
+        assert_pass(
+            simulator(&firmware)
+                .arg(option)
+                .arg(&disk)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+    }
+    let missing = directory.0.join("missing.raw");
+    let output = simulator(&firmware)
+        .arg("--disk-rw")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to open writable disk"));
+    assert!(!missing.exists());
+    for length in [0, 511, 513] {
+        let invalid = directory.write("invalid.raw", &vec![0xa5; length]);
+        let output = simulator(&firmware)
+            .arg("--disk-rw")
+            .arg(&invalid)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(fs::read(&invalid).unwrap(), vec![0xa5; length]);
+    }
+}
+
+#[test]
 fn invalid_elf_segment_ranges_fail_without_panicking() {
     let directory = TestDirectory::new();
     for (offset, value, message) in [
@@ -699,6 +751,160 @@ fn busybox_make_target_selects_interactive_disk_root_without_smoke_options() {
         assert!(args.contains(&directory.0.join(name).display().to_string()));
     }
     assert_eq!(fs::read(&disk).unwrap(), [0; 512]);
+}
+
+#[test]
+fn persistence_harness_uses_disposable_copies_and_preserves_logs_on_all_outcomes() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let simulator = directory.write(
+        "fake-simulator",
+        br#"#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+import sys
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+args = sys.argv[1:]
+mode = '--disk-rw' if '--disk-rw' in args else '--disk'
+disk = Path(args[args.index(mode) + 1])
+assert disk != Path(os.environ['TEST_BASE'])
+assert disk.parent.stat().st_mode & 0o777 == 0o700
+assert args[args.index('--max-cycles') + 1] == str(2**64 - 1)
+for option, name in [('--kernel', 'Image'), ('--dtb', 'rootfs.dtb')]:
+    assert Path(args[args.index(option) + 1]).name == name
+assert Path(args[0]).name == 'fw_jump.elf'
+with open(os.environ['TEST_COPIES'], 'a') as stream:
+    stream.write(str(disk) + '\n')
+case = os.environ['TEST_CASE']
+if case == 'exit':
+    print('EARLY_EXIT', flush=True)
+    sys.exit(1)
+print('RVSIM_BUSYBOX_READY\nrvsim# ', end='', flush=True)
+command = sys.stdin.readline()
+if case == 'failure':
+    print('\nRVSIM_PERSIST_FAIL\nrvsim# ', end='', flush=True)
+elif case == 'timeout':
+    print(command + 'rvsim# ', end='', flush=True)
+else:
+    if mode == '--disk-rw':
+        assert 'sync && mount -o remount,ro' in command
+        disk.write_bytes(b'x' * 512)
+        marker = 'RVSIM_PERSIST_WRITE_OK'
+    else:
+        assert disk.read_bytes() == b'x' * 512
+        assert 'cat /persist.txt' in command
+        if case == 'mutate':
+            disk.write_bytes(b'y' * 512)
+        marker = 'RVSIM_PERSIST_REBOOT_OK'
+    print('\n' + marker + '\nrvsim# ', end='', flush=True)
+signal.pause()
+"#,
+    );
+    fs::set_permissions(&simulator, fs::Permissions::from_mode(0o700)).unwrap();
+    let cargo = directory.write("fake-cargo", b"#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["Image", "rootfs.dtb", "fw_jump.elf"] {
+        directory.write(name, b"test guest artifact");
+    }
+    let disk = directory.write("busybox.raw", &[0; 512]);
+    let log = directory.0.join("persistence.log");
+    let copies = directory.0.join("copies.txt");
+    for (case, pass, expected) in [
+        ("pass", true, "PASS: writable disk data persisted"),
+        ("failure", false, "Guest persistence verification failed"),
+        ("timeout", false, "TIMEOUT:"),
+        (
+            "mutate",
+            false,
+            "Read-only reboot changed the disposable disk",
+        ),
+        ("exit", false, "Simulator exited unexpectedly"),
+    ] {
+        let output = Command::new("make")
+            .current_dir(&root)
+            .arg("disk-persistence-smoke")
+            .arg(format!("CARGO={}", cargo.display()))
+            .arg(format!(
+                "DISK_PERSISTENCE_SIMULATOR={}",
+                simulator.display()
+            ))
+            .arg(format!(
+                "BUSYBOX_ROOTFS_ARTIFACTS={}",
+                directory.0.display()
+            ))
+            .arg(format!("BUSYBOX_ROOTFS_DISK={}", disk.display()))
+            .arg(format!("DISK_PERSISTENCE_LOG={}", log.display()))
+            .arg("DISK_PERSISTENCE_TIMEOUT=1")
+            .env("TEST_BASE", &disk)
+            .env("TEST_COPIES", &copies)
+            .env("TEST_CASE", case)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), pass, "{case}: {output:?}");
+        let saved = fs::read_to_string(&log).unwrap();
+        assert!(saved.contains(expected), "{case}: {saved}");
+        assert!(saved.contains("PASS: base image SHA-256 unchanged:"));
+        assert_eq!(fs::read(&disk).unwrap(), [0; 512]);
+        for path in fs::read_to_string(&copies).unwrap().lines() {
+            assert!(!Path::new(path).exists(), "Disposable copy leaked: {path}");
+        }
+        if pass {
+            let paths = fs::read_to_string(&copies).unwrap();
+            let paths: Vec<_> = paths.lines().collect();
+            assert_eq!(paths.len(), 2);
+            assert_eq!(paths[0], paths[1]);
+            assert!(saved.contains("PASS: read-only reboot image SHA-256 unchanged:"));
+        }
+    }
+}
+
+#[test]
+fn persistence_harness_rejects_input_log_aliases_and_invalid_timeouts() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let inputs: Vec<_> = [
+        "simulator",
+        "fw_jump.elf",
+        "Image",
+        "rootfs.dtb",
+        "busybox.raw",
+    ]
+    .iter()
+    .map(|name| directory.write(name, &[0x5a; 512]))
+    .collect();
+    let command = |log: &Path, timeout: &str| {
+        let mut command = Command::new("python3");
+        command
+            .current_dir(&root)
+            .args(["-I", "tests/initramfs/disk-persistence.py"]);
+        for (option, path) in ["--simulator", "--firmware", "--kernel", "--dtb", "--disk"]
+            .iter()
+            .zip(&inputs)
+        {
+            command.arg(option).arg(path);
+        }
+        command.arg("--log").arg(log).arg("--timeout").arg(timeout);
+        command
+    };
+    for (index, input) in inputs.iter().enumerate() {
+        let hard_link = directory.0.join(format!("hard-link-{index}"));
+        fs::hard_link(input, &hard_link).unwrap();
+        let symlink = directory.0.join(format!("symlink-{index}"));
+        std::os::unix::fs::symlink(input, &symlink).unwrap();
+        for log in [input, &hard_link, &symlink] {
+            let output = command(log, "1").output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("input artifact"));
+            assert_eq!(fs::read(input).unwrap(), [0x5a; 512]);
+        }
+    }
+    let log = directory.0.join("invalid-timeout.log");
+    for timeout in ["0", "-1", "nan", "inf"] {
+        let output = command(&log, timeout).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!log.exists());
+    }
 }
 
 #[test]
