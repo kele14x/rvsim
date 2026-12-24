@@ -517,8 +517,10 @@ They cannot be combined, and none creates or truncates an image:
 Both writable modes (`--disk` and `--disk-rw`) advertise virtio-blk flush
 support instead of the read-only feature; writes stay within the image
 capacity, and negotiated flush requests synchronize the backing file (the
-temporary copy or the host file). QueueNotify still completes DMA
-synchronously before the CPU continues.
+temporary copy or the host file). If the guest does not negotiate flush support,
+each successful write synchronizes the backing file before completion; a sync
+failure returns IOERR. QueueNotify still completes DMA synchronously before
+the CPU continues.
 
 The smoke modes reject `--disk` and `--disk-rw`; `--storage-smoke` and
 `--rootfs-smoke` require `--disk-ro`.

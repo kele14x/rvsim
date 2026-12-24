@@ -334,6 +334,9 @@ impl VirtioBlk {
                             break;
                         }
                     }
+                    if result == 0 && self.transport.driver_features & FLUSH == 0 {
+                        result = u8::from(self.image.sync_all().is_err());
+                    }
                 }
                 4 if !self.read_only && self.transport.driver_features & FLUSH != 0 => {
                     if data.is_empty() {
@@ -483,6 +486,13 @@ mod tests {
     }
 
     fn fixture_with_mode(read_only: bool) -> (Image, VirtioBlk, FlatMemory) {
+        fixture_with_driver_features(read_only, if read_only { RO as u32 } else { FLUSH as u32 })
+    }
+
+    fn fixture_with_driver_features(
+        read_only: bool,
+        driver_features: u32,
+    ) -> (Image, VirtioBlk, FlatMemory) {
         let bytes: Vec<u8> = (0..8192)
             .map(|i| ((i * 37 + 11) ^ (i >> 9)) as u8)
             .collect();
@@ -496,7 +506,7 @@ mod tests {
         for (off, value) in [
             (0x070, 3),
             (0x024, 0),
-            (0x020, if read_only { RO as u32 } else { FLUSH as u32 }),
+            (0x020, driver_features),
             (0x024, 1),
             (0x020, 1),
             (0x070, 11),
@@ -623,6 +633,53 @@ mod tests {
         device.image.read_exact_at(&mut persisted, 7 * 512).unwrap();
         assert_eq!(persisted, payload);
         assert_eq!(device.capacity, 16);
+    }
+
+    #[test]
+    fn writes_without_flush_negotiation_complete_synchronously_and_reopen() {
+        let (image, mut device, mut ram) = fixture_with_driver_features(false, 0);
+        assert_eq!(device.transport.driver_features, VERSION_1);
+        assert_eq!(device.read32(0x070), Ok(15));
+        let mut expected = std::fs::read(&image.0).unwrap();
+        let payload = [0xa5; 512];
+        ram.load(DATA, &payload).unwrap();
+        ram.write32(HEADER, 1).unwrap();
+        descriptor(&mut ram, 1, u64::from(DATA), 256, 1, 3);
+        descriptor(&mut ram, 3, u64::from(DATA + 256), 256, 1, 2);
+        notify(&mut device, &mut ram);
+        assert_eq!(ram.read8(STATUS), Ok(0));
+        assert_eq!(ram.read16(USED + 2), Ok(1));
+        assert_eq!(ram.read32(USED + 8), Ok(1));
+        assert_eq!(ram.slice(DATA, 512).unwrap(), payload);
+        assert!(device.interrupt_pending());
+        expected[7 * 512..8 * 512].copy_from_slice(&payload);
+        assert_eq!(std::fs::read(&image.0).unwrap(), expected);
+        drop(device);
+        let device = VirtioBlk::open(&image.0).unwrap();
+        let mut persisted = [0; 512];
+        device.image.read_exact_at(&mut persisted, 7 * 512).unwrap();
+        assert_eq!(persisted, payload);
+    }
+
+    #[test]
+    fn write_completion_requires_sync_only_without_negotiated_flush() {
+        for (features, expected) in [(0, 1), (FLUSH as u32, 0)] {
+            let (image, mut device, mut ram) = fixture_with_driver_features(false, features);
+            let original = std::fs::read(&image.0).unwrap();
+            device.image = OpenOptions::new().write(true).open("/dev/null").unwrap();
+            assert!(device.image.write_all_at(&[0xa5; 512], 7 * 512).is_ok());
+            assert!(device.image.sync_all().is_err());
+            ram.load(DATA, &[0xa5; 512]).unwrap();
+            ram.write32(HEADER, 1).unwrap();
+            descriptor(&mut ram, 1, u64::from(DATA), 512, 1, 2);
+            notify(&mut device, &mut ram);
+            assert_eq!(ram.read8(STATUS), Ok(expected), "features {features}");
+            assert_eq!(ram.read16(USED + 2), Ok(1));
+            assert_eq!(ram.read32(USED + 8), Ok(1));
+            assert_eq!(ram.slice(DATA, 512).unwrap(), [0xa5; 512]);
+            assert!(device.interrupt_pending());
+            assert_eq!(std::fs::read(&image.0).unwrap(), original);
+        }
     }
 
     #[test]
