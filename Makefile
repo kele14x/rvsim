@@ -21,6 +21,8 @@ DEVICE_TREE_DIR      := tests/device-tree
 DEVICE_TREE_BIN_DIR  := tests/device-tree-bin
 LINUX_DIR            := tests/linux
 LINUX_BIN_DIR        := tests/linux-bin
+LINUX_BUILD_DIR      := $(abspath $(LINUX_BIN_DIR)/build)
+LINUX_SMOKE_INIT     := tests/initramfs/smoke-init.S
 
 # riscv-tests suite prefixes. Override on the command line, e.g.
 #   make riscv-tests RISCV_TEST_SUITES='rv32ui-p rv32uc-p'
@@ -28,9 +30,8 @@ RISCV_TEST_SUITES    ?= rv32ui-p rv32um-p rv32ua-p rv32uc-p rv32uf-p rv32ud-p \
                          rv32mi-p rv32si-p rv32ui-v rv32um-v rv32ua-v rv32uc-v \
                          rv32uf-v rv32ud-v
 
-# Sentinel stamps (placed in bin dirs to avoid rebuild loops)
+# Sentinel stamp (placed in bin dir to avoid rebuild loops)
 RISCV_TESTS_STAMP    := $(RISCV_TESTS_BIN_DIR)/.built
-OPENSBI_STAMP        := $(OPENSBI_BIN_DIR)/.built
 
 # Compiled binaries
 OPENSBI_ELF          := $(OPENSBI_BIN_DIR)/fw_jump.elf
@@ -47,7 +48,8 @@ LINUX_SMOKE_LOG       ?= target/linux-smoke.log
 # =============================================================================
 
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
-        opensbi opensbi-clean device-tree device-tree-clean linux linux-smoke clean
+        opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
+        linux linux-build linux-smoke clean
 
 help:
 	@echo "Targets:"
@@ -62,9 +64,11 @@ help:
 	@echo "  riscv-tests-clean  Remove built test binaries to force a fresh rebuild"
 	@echo "  device-tree        Compile device tree blob (auto-builds on first run)"
 	@echo "  device-tree-clean  Remove compiled device tree blob"
-	@echo "  opensbi            Boot OpenSBI fw_jump.elf (auto-builds on first run)"
+	@echo "  opensbi            Boot OpenSBI with the hello payload"
+	@echo "  opensbi-build      Build RV32 OpenSBI firmware with LLVM without booting"
 	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
+	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with LLVM (Linux host)"
 	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
 
 build:
@@ -181,27 +185,28 @@ device-tree-clean:
 # OpenSBI
 # =============================================================================
 
-# Sentinel file — builds OpenSBI and payload once, skipped on subsequent
-# invocations unless opensbi-clean was run.
-$(OPENSBI_STAMP):
-	@if [ ! -f $(OPENSBI_DIR)/Makefile ]; then \
-		git submodule update --init --depth 1 $(OPENSBI_DIR); \
+opensbi-build:
+	@if [ ! -f "$(OPENSBI_DIR)/Makefile" ]; then \
+		git submodule update --init --depth 1 -- $(OPENSBI_DIR); \
 	fi
-	$(MAKE) -C $(OPENSBI_DIR) \
-		CROSS_COMPILE=riscv64-unknown-linux-gnu- \
+	@actual=$$(git -C $(OPENSBI_DIR) rev-parse HEAD) && expected=$$(git rev-parse :$(OPENSBI_DIR)) && \
+		test "$$actual" = "$$expected" || \
+		{ printf '%s\n' 'OpenSBI must be at the pinned revision (git submodule update -- tests/opensbi).' >&2; exit 1; }
+	$(MAKE) -C $(OPENSBI_DIR) LLVM=1 \
 		PLATFORM=generic \
 		PLATFORM_RISCV_XLEN=32 \
 		PLATFORM_RISCV_ISA=rv32gc \
 		FW_JUMP_ADDR=0x80400000 \
 		FW_JUMP_FDT_ADDR=0x82200000 \
-		-j$$(nproc)
-	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR)
-	@mkdir -p $(OPENSBI_BIN_DIR)
-	@cp $(OPENSBI_DIR)/build/platform/generic/firmware/fw_jump.elf $(OPENSBI_BIN_DIR)/
-	@touch $@
-	@echo "OpenSBI fw_jump.elf and payload copied to $(OPENSBI_BIN_DIR)/"
+		FW_JUMP=y
+	@mkdir -p "$(OPENSBI_BIN_DIR)"
+	cp "$(OPENSBI_DIR)/build/platform/generic/firmware/fw_jump.elf" "$(OPENSBI_ELF)"
 
-opensbi: release-build $(OPENSBI_STAMP) device-tree
+$(OPENSBI_ELF):
+	$(MAKE) opensbi-build
+
+opensbi: release-build $(OPENSBI_ELF) device-tree
+	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR) LLVM=1
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \
@@ -214,16 +219,37 @@ opensbi-clean:
 	fi
 	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR) clean
 	@rm -f $(OPENSBI_ELF)
-	@rm -f $(OPENSBI_PAYLOAD_ELF)
-	@rm -f $(OPENSBI_PAYLOAD_BIN)
-	@rm -f $(OPENSBI_STAMP)
 	@echo "opensbi cleaned"
 
 # =============================================================================
 # Linux
 # =============================================================================
 
-linux: release-build $(OPENSBI_STAMP) device-tree
+linux-build:
+	@test "$$(uname -s)" = Linux || \
+		{ printf '%s\n' 'linux-build needs a Linux host and a case-sensitive filesystem; use a Linux container or VM.' >&2; exit 1; }
+	@if [ ! -f "$(LINUX_DIR)/Makefile" ]; then \
+		git submodule update --init --depth 1 -- $(LINUX_DIR); \
+	fi
+	@actual=$$(git -C $(LINUX_DIR) rev-parse HEAD) && expected=$$(git rev-parse :$(LINUX_DIR)) && \
+		test "$$actual" = "$$expected" || \
+		{ printf '%s\n' 'Linux must be at the pinned revision (git submodule update -- tests/linux).' >&2; exit 1; }
+	@mkdir -p "$(LINUX_BUILD_DIR)"
+	clang --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -fuse-ld=lld -nostdlib -static \
+		-o "$(LINUX_BUILD_DIR)/smoke-init" "$(LINUX_SMOKE_INIT)"
+	@printf '%s\n' 'dir /dev 0755 0 0' 'nod /dev/console 0600 0 0 c 5 1' \
+		'file /init $(LINUX_BUILD_DIR)/smoke-init 0755 0 0' >"$(LINUX_BUILD_DIR)/initramfs.list"
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 rv32_defconfig
+	$(LINUX_DIR)/scripts/config --file "$(LINUX_BUILD_DIR)/.config" \
+		--disable SMP --disable MODULES --disable NET --disable DRM --disable USB \
+		--disable SOUND --disable BPF_SYSCALL --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+		--enable BLK_DEV_INITRD --enable BINFMT_ELF --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE \
+		--enable SERIAL_OF_PLATFORM --set-str INITRAMFS_SOURCE "$(LINUX_BUILD_DIR)/initramfs.list"
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 olddefconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 Image
+	cp "$(LINUX_BUILD_DIR)/arch/riscv/boot/Image" "$(LINUX_IMAGE)"
+
+linux: release-build $(OPENSBI_ELF) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \

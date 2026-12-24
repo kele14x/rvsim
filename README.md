@@ -103,7 +103,31 @@ The DTB is compiled from `tests/device-tree/rvsim.dts`:
 dtc -I dts -O dtb -o tests/device-tree-bin/rvsim.dtb tests/device-tree/rvsim.dts
 ```
 
-## Building OpenSBI
+## Building the smoke-test guest
+
+Run the build targets from a Linux checkout. On macOS, use a Linux container
+or VM (such as one managed by OrbStack), and check out the source on its
+case-sensitive Linux filesystem rather than a macOS bind mount.
+
+```bash
+# Debian / Ubuntu; tested with LLVM 19
+sudo apt install build-essential ca-certificates git clang lld llvm python3 \
+    flex bison bc libssl-dev libelf-dev device-tree-compiler cpio xz-utils pkg-config
+make -j"$(nproc)" opensbi-build
+make -j"$(nproc)" linux-build
+make device-tree
+```
+
+`opensbi-build` writes `tests/opensbi-bin/fw_jump.elf`. `linux-build` writes
+`tests/linux-bin/Image` with the smoke-test `/init` embedded; it is not an
+interactive shell. Both targets use the submodule revisions pinned in rvsim.
+For a custom kernel or a BusyBox shell, see the manual build below.
+
+With a separate guest builder, copy just `fw_jump.elf`, `Image`, and
+`rvsim.dtb` to one host directory and pass it as `LINUX_SMOKE_ARTIFACTS` to
+`make linux-smoke`.
+
+## Building OpenSBI manually
 
 Check out the **opensbi** submodule:
 
@@ -130,7 +154,7 @@ Copy the binary to **opensbi-bin** folder:
 cp build/platform/generic/firmware/fw_jump.elf /path/to/rvsim/tests/opensbi-bin/
 ```
 
-## Building the Linux Kernel
+## Building a custom Linux kernel
 
 ### Prerequisites
 
