@@ -216,6 +216,60 @@ fn raw_payload_uses_companion_elf_symbols_without_loading_it() {
     );
 }
 
+#[test]
+fn linux_smoke_requires_a_complete_marker_line_and_reports_steps() {
+    let directory = TestDirectory::new();
+    for (line, expected_steps) in [
+        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), Some(101)),
+        (b"RVSIM_LINUX_BOOT_OK\r\n".as_slice(), Some(106)),
+        (b"RVSIM_LINUX_BOOT_OK extra\n".as_slice(), None),
+        (b"RVSIM_LINUX_BOOT_OK".as_slice(), None),
+    ] {
+        let mut firmware = elf32(0x80000000, false, false, false);
+        for (index, instruction) in [
+            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
+            0xff1ff06f, 0x0000006f,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut firmware, 0x100 + index * 4, instruction);
+        }
+        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
+        let path = directory.write("console.elf", &firmware);
+        let output = simulator(&path)
+            .args(["--linux-smoke", "5", "--max-cycles", "160"])
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, line);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(steps) = expected_steps {
+            assert!(output.status.success(), "{stderr}");
+            assert!(stderr.contains(&format!("reached after {steps} steps in ")));
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(stderr.contains("TIMEOUT: exceeded 160 cycles"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn linux_smoke_times_out_even_if_tohost_indicates_success() {
+    let directory = TestDirectory::new();
+    let path = directory.write("tohost.elf", &elf32(0x80000000, false, true, true));
+    let output = simulator(&path)
+        .args(["--linux-smoke", "1", "--max-cycles", "1000000000"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("TIMEOUT: Linux /init marker not reached within 1 s"),
+        "{stderr}"
+    );
+}
+
 fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

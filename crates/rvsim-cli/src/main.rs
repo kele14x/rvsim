@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::process;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use goblin::elf::{header, Elf};
 use rvsim_core::cpu::Hart;
@@ -17,6 +18,34 @@ use rvsim_mem::plic::Plic;
 use rvsim_mem::uart::Uart;
 
 static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+const LINUX_BOOT_MARKER: &[u8] = b"RVSIM_LINUX_BOOT_OK";
+
+struct SmokeConsole {
+    stdout: io::Stdout,
+    reached: Arc<AtomicBool>,
+    line: Vec<u8>,
+}
+
+impl Write for SmokeConsole {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.stdout.write(bytes)?;
+        for &byte in &bytes[..written] {
+            if byte == b'\n' {
+                if self.line.strip_suffix(b"\r").unwrap_or(&self.line) == LINUX_BOOT_MARKER {
+                    self.reached.store(true, Ordering::Relaxed);
+                }
+                self.line.clear();
+            } else if self.line.len() < LINUX_BOOT_MARKER.len() + 2 {
+                self.line.push(byte);
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdout.flush()
+    }
+}
 
 extern "C" fn request_exit(signal: libc::c_int) {
     EXIT_SIGNAL.store(signal, Ordering::Relaxed);
@@ -116,6 +145,7 @@ struct CliArgs {
     kernel_addr: u32,
     tohost_elf: Option<String>,
     max_cycles: Option<u64>,
+    linux_smoke: Option<Duration>,
 }
 
 fn parse_args() -> CliArgs {
@@ -128,6 +158,7 @@ fn parse_args() -> CliArgs {
     let mut kernel_addr: u32 = DEFAULT_KERNEL_ADDR;
     let mut max_cycles: Option<u64> = None;
     let mut tohost_elf: Option<String> = None;
+    let mut linux_smoke = None;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -200,6 +231,18 @@ fn parse_args() -> CliArgs {
                     process::exit(2);
                 }));
             }
+            "--linux-smoke" => {
+                linux_smoke = Some(
+                    iter.next()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .filter(|&seconds| seconds > 0)
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| {
+                            eprintln!("--linux-smoke requires a positive timeout in seconds");
+                            process::exit(2);
+                        }),
+                );
+            }
             "-h" | "--help" => {
                 print_usage();
                 process::exit(0);
@@ -234,6 +277,7 @@ fn parse_args() -> CliArgs {
         kernel_addr,
         tohost_elf,
         max_cycles,
+        linux_smoke,
     }
 }
 
@@ -268,6 +312,7 @@ fn print_usage() {
     );
     eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
+    eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
 }
 
 fn load_segments(
@@ -345,6 +390,9 @@ fn main() {
 }
 
 fn run(args: CliArgs) -> i32 {
+    let smoke = args
+        .linux_smoke
+        .map(|timeout| (Instant::now(), timeout, Arc::new(AtomicBool::new(false))));
     let elf_data = fs::read(&args.elf_path).unwrap_or_else(|e| {
         eprintln!("Failed to read {}: {}", args.elf_path, e);
         process::exit(1);
@@ -357,7 +405,15 @@ fn run(args: CliArgs) -> i32 {
 
     let ram = FlatMemory::new(RAM_SIZE, RAM_BASE);
     let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let uart = Uart::new(Box::new(std::io::stdout()), rx_queue.clone());
+    let serial: Box<dyn Write + Send> = match &smoke {
+        Some((_, _, reached)) => Box::new(SmokeConsole {
+            stdout: io::stdout(),
+            reached: reached.clone(),
+            line: Vec::new(),
+        }),
+        None => Box::new(io::stdout()),
+    };
+    let uart = Uart::new(serial, rx_queue.clone());
     let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
 
     // For PIE firmware (ET_DYN, e.g. OpenSBI fw_jump.elf), p_paddr is a
@@ -430,7 +486,9 @@ fn run(args: CliArgs) -> i32 {
         None
     };
 
-    let tohost_result = if let Some(path) = &args.tohost_elf {
+    let tohost_result = if smoke.is_some() {
+        Ok(None)
+    } else if let Some(path) = &args.tohost_elf {
         fs::read(path)
             .map_err(|error| format!("cannot read {}: {}", path, error))
             .and_then(|data| {
@@ -455,7 +513,7 @@ fn run(args: CliArgs) -> i32 {
         }
     };
 
-    if tohost_addr.is_none() && dtb_loaded_at.is_none() {
+    if smoke.is_none() && tohost_addr.is_none() && dtb_loaded_at.is_none() {
         // Only warn for riscv-tests-style binaries; a real kernel boot won't have tohost.
         eprintln!("Warning: 'tohost' symbol not found in ELF");
     }
@@ -478,7 +536,7 @@ fn run(args: CliArgs) -> i32 {
             return 1;
         }
     };
-    let _termios_guard = if args.kernel_path.is_some() {
+    let _termios_guard = if args.kernel_path.is_some() && smoke.is_none() {
         let guard = set_minimal_raw_mode();
         let rq = rx_queue.clone();
         thread::spawn(move || {
@@ -535,6 +593,28 @@ fn run(args: CliArgs) -> i32 {
         pc_idx = (pc_idx + 1) & 7;
         hart.step(&mut bus, pending);
         cycle_count += 1;
+        if let Some((start, timeout, marker)) = &smoke {
+            let reached = marker.load(Ordering::Relaxed);
+            if reached || cycle_count & 0xfff == 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= *timeout {
+                    eprintln!(
+                        "TIMEOUT: Linux /init marker not reached within {} s ({} steps)",
+                        timeout.as_secs(),
+                        cycle_count
+                    );
+                    return 1;
+                }
+                if reached {
+                    eprintln!(
+                        "PASS: Linux /init reached after {} steps in {:.3} s",
+                        cycle_count,
+                        elapsed.as_secs_f64()
+                    );
+                    return 0;
+                }
+            }
+        }
         if sbi_log && prev_priv == 1 && hart.priv_mode == 3 {
             eprintln!(
                 "[{}] SBI ecall @ 0x{:08x}: eid=0x{:08x} fid=0x{:08x} a0=0x{:08x} a1=0x{:08x}",

@@ -299,6 +299,22 @@ cargo run -- \
 Kernel output appears on stdout. Use `--max-cycles` to control the
 simulation length (default 1 billion cycles).
 
+### Linux boot smoke test
+
+Run `make linux-smoke` with prebuilt firmware, DTB, and a kernel whose embedded
+initramfs `/init` prints `RVSIM_LINUX_BOOT_OK` on its own serial line. To use
+artifacts built in OrbStack without copying them into the repository:
+
+```bash
+make linux-smoke LINUX_SMOKE_ARTIFACTS=/path/to/artifacts
+```
+
+The directory must contain `fw_jump.elf`, `rvsim.dtb`, and `Image`. The test
+reports simulator steps and host wall time at the marker, and saves the serial
+log and simulator diagnostics to `target/linux-smoke.log` on pass or failure.
+Override the 120-second timeout with `LINUX_SMOKE_TIMEOUT` (in seconds) and the
+log path with `LINUX_SMOKE_LOG`.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |

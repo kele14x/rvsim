@@ -38,13 +38,16 @@ OPENSBI_PAYLOAD_ELF  := $(OPENSBI_BIN_DIR)/hello.elf
 OPENSBI_PAYLOAD_BIN  := $(OPENSBI_BIN_DIR)/hello.bin
 DEVICE_TREE_DTB      := $(DEVICE_TREE_BIN_DIR)/rvsim.dtb
 LINUX_IMAGE          := $(LINUX_BIN_DIR)/Image
+LINUX_SMOKE_ARTIFACTS ?=
+LINUX_SMOKE_TIMEOUT   ?= 120
+LINUX_SMOKE_LOG       ?= target/linux-smoke.log
 
 # =============================================================================
 # Targets
 # =============================================================================
 
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
-        opensbi opensbi-clean device-tree device-tree-clean linux clean
+        opensbi opensbi-clean device-tree device-tree-clean linux linux-smoke clean
 
 help:
 	@echo "Targets:"
@@ -62,6 +65,7 @@ help:
 	@echo "  opensbi            Boot OpenSBI fw_jump.elf (auto-builds on first run)"
 	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
+	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -224,3 +228,19 @@ linux: release-build $(OPENSBI_STAMP) device-tree
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \
 		--kernel $(LINUX_IMAGE)
+
+linux-smoke:
+	@mkdir -p "$$(dirname "$(LINUX_SMOKE_LOG)")"
+	@result=0; \
+	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
+		"$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+		--dtb "$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/rvsim.dtb,$(DEVICE_TREE_DTB))" \
+		--kernel "$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/Image,$(LINUX_IMAGE))" \
+		--linux-smoke "$(LINUX_SMOKE_TIMEOUT)" </dev/null >"$(LINUX_SMOKE_LOG)" 2>&1 || result=$$?; \
+	if [ "$$result" -eq 0 ]; then \
+		grep '^PASS: Linux /init reached ' "$(LINUX_SMOKE_LOG)" || result=$$?; \
+	else \
+		tail -n 15 "$(LINUX_SMOKE_LOG)"; \
+	fi; \
+	printf 'Serial log: %s\n' "$(LINUX_SMOKE_LOG)"; \
+	exit "$$result"
