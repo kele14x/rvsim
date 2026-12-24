@@ -28,6 +28,12 @@ impl FlatMemory {
         Ok(())
     }
 
+    pub fn slice(&self, addr: u32, len: usize) -> Result<&[u8], Trap> {
+        let start = addr.checked_sub(self.base).ok_or(Trap::LoadAccessFault)? as usize;
+        let end = start.checked_add(len).ok_or(Trap::LoadAccessFault)?;
+        self.data.get(start..end).ok_or(Trap::LoadAccessFault)
+    }
+
     fn offset(&self, addr: u32) -> Option<usize> {
         let off = addr.wrapping_sub(self.base) as usize;
         if off < self.data.len() {

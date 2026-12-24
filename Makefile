@@ -42,6 +42,14 @@ LINUX_IMAGE          := $(LINUX_BIN_DIR)/Image
 LINUX_SMOKE_ARTIFACTS ?=
 LINUX_SMOKE_TIMEOUT   ?= 120
 LINUX_SMOKE_LOG       ?= target/linux-smoke.log
+LINUX_EXTRA_CONFIG   ?=
+STORAGE_BIN_DIR      ?= tests/linux-bin/storage
+STORAGE_IMAGE        := $(STORAGE_BIN_DIR)/Image
+STORAGE_DTB          := $(DEVICE_TREE_BIN_DIR)/storage.dtb
+STORAGE_DISK         ?= $(STORAGE_BIN_DIR)/disk.raw
+STORAGE_SMOKE_ARTIFACTS ?=
+STORAGE_SMOKE_TIMEOUT ?= 120
+STORAGE_SMOKE_LOG     ?= target/storage-smoke.log
 
 # =============================================================================
 # Targets
@@ -49,7 +57,7 @@ LINUX_SMOKE_LOG       ?= target/linux-smoke.log
 
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
-        linux linux-build linux-smoke clean
+        linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke clean
 
 help:
 	@echo "Targets:"
@@ -70,6 +78,9 @@ help:
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
 	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with LLVM (Linux host)"
 	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
+	@echo "  linux-storage-build Build a separate Linux kernel for read-only storage verification"
+	@echo "  storage-disk       Generate the known-byte raw disk fixture"
+	@echo "  storage-smoke      Verify Linux reads known bytes from /dev/vda"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -244,10 +255,42 @@ linux-build:
 		--disable SMP --disable MODULES --disable NET --disable DRM --disable USB \
 		--disable SOUND --disable BPF_SYSCALL --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
 		--enable BLK_DEV_INITRD --enable BINFMT_ELF --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE \
-		--enable SERIAL_OF_PLATFORM --set-str INITRAMFS_SOURCE "$(LINUX_BUILD_DIR)/initramfs.list"
+		--enable SERIAL_OF_PLATFORM --set-str INITRAMFS_SOURCE "$(LINUX_BUILD_DIR)/initramfs.list" $(LINUX_EXTRA_CONFIG)
 	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 olddefconfig
 	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 Image
 	cp "$(LINUX_BUILD_DIR)/arch/riscv/boot/Image" "$(LINUX_IMAGE)"
+
+linux-storage-build:
+	$(MAKE) linux-build LINUX_BIN_DIR="$(STORAGE_BIN_DIR)" \
+		LINUX_SMOKE_INIT=tests/initramfs/storage-init.S \
+		LINUX_EXTRA_CONFIG='--enable BLOCK --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_BLK --enable DEVTMPFS'
+	$(MAKE) "$(STORAGE_DTB)"
+
+$(STORAGE_DTB): $(DEVICE_TREE_DIR)/storage.dts $(DEVICE_TREE_DIR)/rvsim.dts
+	@mkdir -p "$(DEVICE_TREE_BIN_DIR)"
+	dtc -I dts -O dtb -o "$@" "$<"
+
+storage-disk:
+	@mkdir -p "$$(dirname "$(STORAGE_DISK)")"
+	@test ! -e "$(STORAGE_DISK)" || { printf '%s\n' 'Refusing to overwrite an existing disk image.' >&2; exit 1; }
+	python3 -I -c 'import sys; from pathlib import Path; p = Path(sys.argv[1]); p.open("xb").write(bytes(((i * 37 + 11) ^ (i >> 9)) & 255 for i in range(16384)))' "$(STORAGE_DISK)"
+
+storage-smoke:
+	@mkdir -p "$$(dirname "$(STORAGE_SMOKE_LOG)")"
+	@result=0; \
+	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
+		"$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/storage.dtb,$(STORAGE_DTB))" \
+		--kernel "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/Image,$(STORAGE_IMAGE))" \
+		--disk "$(STORAGE_DISK)" --storage-smoke "$(STORAGE_SMOKE_TIMEOUT)" \
+		</dev/null >"$(STORAGE_SMOKE_LOG)" 2>&1 || result=$$?; \
+	if [ "$$result" -eq 0 ]; then \
+		grep '^PASS: Linux /dev/vda verification reached ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
+	else \
+		tail -n 15 "$(STORAGE_SMOKE_LOG)"; \
+	fi; \
+	printf 'Serial log: %s\n' "$(STORAGE_SMOKE_LOG)"; \
+	exit "$$result"
 
 linux: release-build $(OPENSBI_ELF) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \

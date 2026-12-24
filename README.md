@@ -339,6 +339,46 @@ log and simulator diagnostics to `target/linux-smoke.log` on pass or failure.
 Override the 120-second timeout with `LINUX_SMOKE_TIMEOUT` (in seconds) and the
 log path with `LINUX_SMOKE_LOG`.
 
+### Read-only virtio-blk storage smoke test
+
+Build a separate storage-test kernel on Linux (or in a Linux container on
+macOS), without replacing the boot-smoke kernel:
+
+```bash
+make -j"$(nproc)" linux-storage-build
+```
+
+This writes `tests/linux-bin/storage/Image` and
+`tests/device-tree-bin/storage.dtb`. Copy these and `fw_jump.elf` back to the
+simulator host if using a separate builder. On the host:
+
+```bash
+make storage-disk
+make storage-smoke
+# Or use a directory containing Image, storage.dtb, and fw_jump.elf:
+make storage-smoke STORAGE_SMOKE_ARTIFACTS=/path/to/storage-artifacts
+```
+
+The fixture is a 16 KiB raw image at `tests/linux-bin/storage/disk.raw`;
+`storage-disk` refuses to overwrite an existing image. The storage `/init`
+mounts devtmpfs, reads and checks all 4096 bytes from `/dev/vda` against a
+sector-dependent pattern, and verifies the device's read-only status with
+`BLKROGET`. Only then does it print `RVSIM_STORAGE_OK`. The test reports steps and
+wall time and saves `target/storage-smoke.log` on success or failure. Override
+`STORAGE_DISK`, `STORAGE_SMOKE_TIMEOUT` (default 120 seconds), and
+`STORAGE_SMOKE_LOG` as needed. A custom disk must contain the same pattern to
+pass this fixture. `RVSIM_STORAGE_FAIL stage=N` fails immediately: stages 1–5
+identify devtmpfs mount, device open, read, byte comparison, and read-only
+status checks respectively.
+
+For interactive guests with a virtio-enabled kernel and the storage DTB,
+attach any nonempty, 512-byte-aligned raw image with `--disk /path/to/disk.raw`.
+The simulator opens the backing file read-only, advertises `VIRTIO_BLK_F_RO`,
+and rejects block writes. The device uses modern virtio-MMIO at `0x10001000`,
+PLIC source 1, and one split queue; indirect descriptors and event-index
+features are not advertised. The existing `linux-smoke` target, kernel
+fixture, and device tree remain separate and unchanged.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |

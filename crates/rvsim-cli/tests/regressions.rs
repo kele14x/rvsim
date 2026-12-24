@@ -270,6 +270,146 @@ fn linux_smoke_times_out_even_if_tohost_indicates_success() {
     );
 }
 
+#[test]
+fn storage_smoke_requires_its_own_complete_marker_and_preserves_disk() {
+    let directory = TestDirectory::new();
+    let disk = directory.write("disk.raw", &[0x5a; 512]);
+    for (line, pass) in [
+        (b"RVSIM_STORAGE_OK\n".as_slice(), true),
+        (b"RVSIM_STORAGE_OK\r\n".as_slice(), true),
+        (b"RVSIM_STORAGE_OK extra\n".as_slice(), false),
+        (b"RVSIM_STORAGE_OK".as_slice(), false),
+        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), false),
+        (b"RVSIM_STORAGE_FAIL stage=4\n".as_slice(), false),
+        (b"RVSIM_STORAGE_FAIL\r\n".as_slice(), false),
+    ] {
+        let mut firmware = elf32(0x80000000, false, false, false);
+        for (index, instruction) in [
+            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
+            0xff1ff06f, 0x0000006f,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut firmware, 0x100 + index * 4, instruction);
+        }
+        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
+        let path = directory.write("console.elf", &firmware);
+        let output = simulator(&path)
+            .args(["--storage-smoke", "5", "--max-cycles", "160", "--disk"])
+            .arg(&disk)
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, line);
+        assert_eq!(
+            output.status.success(),
+            pass,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if pass {
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("PASS: Linux /dev/vda verification reached after "));
+        } else if line.starts_with(b"RVSIM_STORAGE_FAIL") {
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("FAIL: Linux /dev/vda verification failed after "));
+        }
+        assert_eq!(fs::read(&disk).unwrap(), [0x5a; 512]);
+    }
+}
+
+#[test]
+fn storage_smoke_rejects_invalid_arguments_images_and_times_out() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, true, true));
+    for args in [
+        vec!["--disk"],
+        vec!["--storage-smoke", "0"],
+        vec!["--storage-smoke", "1"],
+        vec!["--storage-smoke", "1", "--linux-smoke", "1"],
+    ] {
+        let output = simulator(&firmware).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+    for name in ["empty.raw", "short.raw", "missing.raw"] {
+        let disk = if name == "missing.raw" {
+            directory.0.join(name)
+        } else {
+            directory.write(name, if name == "empty.raw" { &[] } else { &[1] })
+        };
+        let output = simulator(&firmware)
+            .arg("--disk")
+            .arg(disk)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to open read-only disk"));
+    }
+    let disk = directory.write("valid.raw", &[0; 512]);
+    let output = simulator(&firmware)
+        .args([
+            "--storage-smoke",
+            "1",
+            "--max-cycles",
+            "1000000000",
+            "--disk",
+        ])
+        .arg(&disk)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("TIMEOUT: Linux /dev/vda verification marker not reached within 1 s"));
+}
+
+#[test]
+fn storage_make_target_saves_logs_and_fixture_does_not_overwrite_images() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = directory.write(
+        "fake-cargo",
+        b"#!/bin/sh\nprintf '%s\\n' \"$TEST_RESULT\"\nexit \"$TEST_STATUS\"\n",
+    );
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = directory.0.join("serial.log");
+    for (result, status) in [
+        (
+            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
+            "0",
+        ),
+        ("TIMEOUT: fixture", "1"),
+    ] {
+        let output = Command::new("make")
+            .current_dir(&root)
+            .arg("storage-smoke")
+            .arg(format!("CARGO={}", cargo.display()))
+            .arg(format!("STORAGE_SMOKE_LOG={}", log.display()))
+            .env("TEST_RESULT", result)
+            .env("TEST_STATUS", status)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), status == "0");
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("{result}\n"));
+    }
+    let disk = directory.0.join("fixture.raw");
+    let generate = || {
+        Command::new("make")
+            .current_dir(&root)
+            .arg("storage-disk")
+            .arg(format!("STORAGE_DISK={}", disk.display()))
+            .output()
+            .unwrap()
+    };
+    assert!(generate().status.success());
+    let bytes = fs::read(&disk).unwrap();
+    assert_eq!(bytes.len(), 16384);
+    for (index, &byte) in bytes.iter().enumerate() {
+        assert_eq!(byte, ((index * 37 + 11) ^ (index >> 9)) as u8);
+    }
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+}
+
 fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

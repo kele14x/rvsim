@@ -8,12 +8,14 @@ use crate::clint::{Clint, CLINT_BASE, CLINT_SIZE};
 use crate::flat::FlatMemory;
 use crate::plic::{Plic, PLIC_BASE, PLIC_SIZE};
 use crate::uart::{Uart, UART_BASE, UART_SIZE};
+use crate::virtio_blk::{VirtioBlk, VIRTIO_BLK_BASE, VIRTIO_BLK_IRQ, VIRTIO_BLK_SIZE};
 
 pub struct Bus {
     pub ram: FlatMemory,
     pub clint: Clint,
     pub plic: Plic,
     pub uart: Uart,
+    pub virtio_blk: Option<VirtioBlk>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +23,7 @@ enum Region {
     Clint(u32),
     Plic(u32),
     Uart(u32),
+    VirtioBlk(u32),
     Ram,
 }
 
@@ -31,6 +34,7 @@ impl Bus {
             clint,
             plic,
             uart,
+            virtio_blk: None,
         }
     }
 
@@ -41,6 +45,8 @@ impl Bus {
             Region::Plic(addr - PLIC_BASE)
         } else if (UART_BASE..UART_BASE.wrapping_add(UART_SIZE)).contains(&addr) {
             Region::Uart(addr - UART_BASE)
+        } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&addr) {
+            Region::VirtioBlk(addr - VIRTIO_BLK_BASE)
         } else {
             Region::Ram
         }
@@ -53,6 +59,15 @@ impl Bus {
             self.plic.set_pending(10);
         } else {
             self.plic.clear_pending(10);
+        }
+        if self
+            .virtio_blk
+            .as_ref()
+            .is_some_and(VirtioBlk::interrupt_pending)
+        {
+            self.plic.set_pending(VIRTIO_BLK_IRQ);
+        } else {
+            self.plic.clear_pending(VIRTIO_BLK_IRQ);
         }
     }
 
@@ -82,6 +97,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.read8(off),
             Region::Plic(off) => self.plic.read8(off),
             Region::Uart(off) => self.uart.read8(off),
+            Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read8(off)),
             Region::Ram => self.ram.read8(addr),
         }
     }
@@ -91,6 +107,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.read16(off),
             Region::Plic(off) => self.plic.read16(off),
             Region::Uart(off) => self.uart.read16(off),
+            Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read16(off)),
             Region::Ram => self.ram.read16(addr),
         }
     }
@@ -100,6 +117,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.read32(off),
             Region::Plic(off) => self.plic.read32(off),
             Region::Uart(off) => self.uart.read32(off),
+            Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read32(off)),
             Region::Ram => self.ram.read32(addr),
         }
     }
@@ -109,6 +127,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.write8(off, val),
             Region::Plic(off) => self.plic.write8(off, val),
             Region::Uart(off) => self.uart.write8(off, val),
+            Region::VirtioBlk(_) => Err(Trap::StoreAccessFault),
             Region::Ram => self.ram.write8(addr, val),
         }
     }
@@ -118,6 +137,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.write16(off, val),
             Region::Plic(off) => self.plic.write16(off, val),
             Region::Uart(off) => self.uart.write16(off, val),
+            Region::VirtioBlk(_) => Err(Trap::StoreAccessFault),
             Region::Ram => self.ram.write16(addr, val),
         }
     }
@@ -127,6 +147,10 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.write32(off, val),
             Region::Plic(off) => self.plic.write32(off, val),
             Region::Uart(off) => self.uart.write32(off, val),
+            Region::VirtioBlk(off) => match &mut self.virtio_blk {
+                Some(device) => device.write32(off, val, &mut self.ram),
+                None => Ok(()),
+            },
             Region::Ram => self.ram.write32(addr, val),
         }
     }
