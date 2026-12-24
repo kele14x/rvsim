@@ -363,9 +363,7 @@ fn empty_isa_suite_fails_but_populated_suite_reports_results() {
     let make = |result: &str| {
         Command::new("make")
             .current_dir(&root)
-            .args(["-o", "build", "-o"])
-            .arg(directory.0.join(".built"))
-            .arg("riscv-tests")
+            .args(["-o", "build", "-o", "riscv-tests-build", "riscv-tests"])
             .arg(format!("RISCV_TESTS_BIN_DIR={}", directory.0.display()))
             .arg("RISCV_TEST_SUITES=rv32ui-p")
             .arg(format!("CARGO={}", cargo.display()))
