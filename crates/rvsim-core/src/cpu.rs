@@ -9,7 +9,7 @@ use crate::csr::{
 use crate::decode::{decode, expand_compressed};
 use crate::execute::execute;
 use crate::mem::Memory;
-use crate::mmu::{translate, AccessType};
+use crate::mmu::{translate, translate_sized, AccessType};
 use crate::reg::{FpRegFile, RegFile};
 use crate::trap::{Trap, TrapInfo};
 
@@ -73,7 +73,7 @@ impl Hart {
     /// boundary — the second halfword may fault independently with the correct
     /// VA in tval.
     pub fn fetch_inst<M: Memory>(&self, mem: &M) -> Result<(u32, u8), TrapInfo> {
-        let pa_lo = self.translate(mem, self.pc, AccessType::Fetch)?;
+        let pa_lo = self.translate_sized(mem, self.pc, AccessType::Fetch, 2)?;
         let lo = mem
             .read16(pa_lo)
             .map_err(|_| TrapInfo::new(Trap::InstructionAccessFault, self.pc))?;
@@ -84,48 +84,140 @@ impl Hart {
         }
 
         let pc_hi = self.pc.wrapping_add(2);
-        let pa_hi = self.translate(mem, pc_hi, AccessType::Fetch)?;
+        let pa_hi = self.translate_sized(mem, pc_hi, AccessType::Fetch, 2)?;
+        if u64::from(pa_lo) + 2 == u64::from(pa_hi) {
+            self.translate_sized(mem, self.pc, AccessType::Fetch, 4)?;
+        }
         let hi = mem
             .read16(pa_hi)
             .map_err(|_| TrapInfo::new(Trap::InstructionAccessFault, pc_hi))?;
         Ok((((hi as u32) << 16) | lo as u32, 4))
     }
 
+    pub(crate) fn translate_sized<M: Memory>(
+        &self,
+        mem: &M,
+        va: u32,
+        access: AccessType,
+        len: u32,
+    ) -> Result<u32, TrapInfo> {
+        translate_sized(self, mem, va, access, len)
+    }
+
     pub fn load8<M: Memory>(&self, mem: &M, va: u32) -> Result<u8, TrapInfo> {
-        let pa = self.translate(mem, va, AccessType::Load)?;
-        Ok(mem.read8(pa)?)
+        Ok(self.load_value(mem, va, 1)? as u8)
     }
     pub fn load16<M: Memory>(&self, mem: &M, va: u32) -> Result<u16, TrapInfo> {
-        let pa = self.translate(mem, va, AccessType::Load)?;
-        Ok(mem.read16(pa)?)
+        Ok(self.load_value(mem, va, 2)? as u16)
     }
     pub fn load32<M: Memory>(&self, mem: &M, va: u32) -> Result<u32, TrapInfo> {
-        let pa = self.translate(mem, va, AccessType::Load)?;
-        Ok(mem.read32(pa)?)
-    }
-    pub fn store8<M: Memory>(&mut self, mem: &mut M, va: u32, val: u8) -> Result<(), TrapInfo> {
-        self.reservation = None;
-        let pa = self.translate(mem, va, AccessType::Store)?;
-        Ok(mem.write8(pa, val)?)
-    }
-    pub fn store16<M: Memory>(&mut self, mem: &mut M, va: u32, val: u16) -> Result<(), TrapInfo> {
-        self.reservation = None;
-        let pa = self.translate(mem, va, AccessType::Store)?;
-        Ok(mem.write16(pa, val)?)
-    }
-    pub fn store32<M: Memory>(&mut self, mem: &mut M, va: u32, val: u32) -> Result<(), TrapInfo> {
-        self.reservation = None;
-        let pa = self.translate(mem, va, AccessType::Store)?;
-        Ok(mem.write32(pa, val)?)
+        Ok(self.load_value(mem, va, 4)? as u32)
     }
     pub fn load64<M: Memory>(&self, mem: &M, va: u32) -> Result<u64, TrapInfo> {
-        let lo = self.load32(mem, va)? as u64;
-        let hi = self.load32(mem, va.wrapping_add(4))? as u64;
-        Ok((hi << 32) | lo)
+        self.load_value(mem, va, 8)
+    }
+    pub fn store8<M: Memory>(&mut self, mem: &mut M, va: u32, val: u8) -> Result<(), TrapInfo> {
+        self.store_value(mem, va, u64::from(val), 1)
+    }
+    pub fn store16<M: Memory>(&mut self, mem: &mut M, va: u32, val: u16) -> Result<(), TrapInfo> {
+        self.store_value(mem, va, u64::from(val), 2)
+    }
+    pub fn store32<M: Memory>(&mut self, mem: &mut M, va: u32, val: u32) -> Result<(), TrapInfo> {
+        self.store_value(mem, va, u64::from(val), 4)
     }
     pub fn store64<M: Memory>(&mut self, mem: &mut M, va: u32, val: u64) -> Result<(), TrapInfo> {
-        self.store32(mem, va, val as u32)?;
-        self.store32(mem, va.wrapping_add(4), (val >> 32) as u32)?;
+        self.store_value(mem, va, val, 8)
+    }
+
+    fn access_pages<M: Memory>(
+        &self,
+        mem: &M,
+        va: u32,
+        access: AccessType,
+        len: u32,
+    ) -> Result<(u32, u32, u32), TrapInfo> {
+        let first_len = len.min(4096 - (va & 0xfff));
+        let first = self.translate_sized(mem, va, access, first_len)?;
+        if first_len == len {
+            return Ok((first, first, first_len));
+        }
+        let second_va = va.wrapping_add(first_len);
+        let second = self.translate_sized(mem, second_va, access, len - first_len)?;
+        if u64::from(first) + u64::from(first_len) == u64::from(second) {
+            self.translate_sized(mem, va, access, len)?;
+        }
+        Ok((first, second, first_len))
+    }
+
+    fn load_value<M: Memory>(&self, mem: &M, va: u32, len: u32) -> Result<u64, TrapInfo> {
+        let (first, second, first_len) = self.access_pages(mem, va, AccessType::Load, len)?;
+        if first_len == len || u64::from(first) + u64::from(first_len) == u64::from(second) {
+            return match len {
+                1 => mem.read8(first).map(u64::from),
+                2 => mem.read16(first).map(u64::from),
+                4 => mem.read32(first).map(u64::from),
+                8 => {
+                    let lo = mem
+                        .read32(first)
+                        .map_err(|_| TrapInfo::new(Trap::LoadAccessFault, va))?;
+                    let hi = mem
+                        .read32(first.wrapping_add(4))
+                        .map_err(|_| TrapInfo::new(Trap::LoadAccessFault, va.wrapping_add(4)))?;
+                    Ok((u64::from(hi) << 32) | u64::from(lo))
+                }
+                _ => unreachable!(),
+            }
+            .map_err(|_| TrapInfo::new(Trap::LoadAccessFault, va));
+        }
+        let mut result = 0;
+        for offset in 0..len {
+            let pa = if offset < first_len {
+                first + offset
+            } else {
+                second + offset - first_len
+            };
+            let byte = mem
+                .read8(pa)
+                .map_err(|_| TrapInfo::new(Trap::LoadAccessFault, va.wrapping_add(offset)))?;
+            result |= u64::from(byte) << (offset * 8);
+        }
+        Ok(result)
+    }
+
+    fn store_value<M: Memory>(
+        &mut self,
+        mem: &mut M,
+        va: u32,
+        val: u64,
+        len: u32,
+    ) -> Result<(), TrapInfo> {
+        self.reservation = None;
+        let (first, second, first_len) = self.access_pages(mem, va, AccessType::Store, len)?;
+        if first_len == len || u64::from(first) + u64::from(first_len) == u64::from(second) {
+            return match len {
+                1 => mem.write8(first, val as u8),
+                2 => mem.write16(first, val as u16),
+                4 => mem.write32(first, val as u32),
+                8 => {
+                    mem.write32(first, val as u32)
+                        .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va))?;
+                    mem.write32(first.wrapping_add(4), (val >> 32) as u32)
+                        .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va.wrapping_add(4)))?;
+                    Ok(())
+                }
+                _ => unreachable!(),
+            }
+            .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va));
+        }
+        for offset in 0..len {
+            let pa = if offset < first_len {
+                first + offset
+            } else {
+                second + offset - first_len
+            };
+            mem.write8(pa, (val >> (offset * 8)) as u8)
+                .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va.wrapping_add(offset)))?;
+        }
         Ok(())
     }
 

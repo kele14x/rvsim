@@ -33,45 +33,42 @@ use crate::trap::{Trap, TrapInfo};
 pub fn check(
     hart: &Hart,
     pa: u32,
+    len: u32,
     va: u32,
     access: AccessType,
     eff_priv: u8,
 ) -> Result<(), TrapInfo> {
+    let start = u64::from(pa);
+    let end = start + u64::from(len);
     let mut prev_addr: u32 = 0;
     for i in 0..PMP_NUM_ENTRIES {
         let cfg = read_cfg(hart, i);
         let addr = read_addr(hart, i);
         let a = (cfg & PMP_A_MASK) >> PMP_A_SHIFT;
 
-        let matched = match a {
-            PMP_A_OFF => false,
-            PMP_A_TOR => {
-                let lo = prev_addr.wrapping_shl(2);
-                let hi = addr.wrapping_shl(2);
-                lo <= pa && pa < hi
-            }
+        let range = match a {
+            PMP_A_OFF => None,
+            PMP_A_TOR => Some((u64::from(prev_addr) << 2, u64::from(addr) << 2)),
             PMP_A_NA4 => {
-                let base = addr.wrapping_shl(2);
-                pa >= base && pa < base.wrapping_add(4)
+                let base = u64::from(addr) << 2;
+                Some((base, base + 4))
             }
             PMP_A_NAPOT => {
-                // size encoded as: pmpaddr = base[..] | 0 | (k-3) trailing 1s,
-                // where region size = 2^k bytes (k ≥ 3). 64-bit math throughout
-                // so the whole-space encoding (trail=31, size=16 GiB) works.
-                let trail = addr.trailing_ones();
-                let size_log2 = trail + 3;
-                let size: u64 = 1u64 << size_log2;
-                let mask: u64 = size - 1;
-                let base = ((addr as u64) << 2) & !mask;
-                let pa64 = pa as u64;
-                pa64 >= base && pa64 < base + size
+                let size = 1u64 << (addr.trailing_ones() + 3);
+                let base = (u64::from(addr) << 2) & !(size - 1);
+                Some((base, base + size))
             }
-            _ => false,
+            _ => None,
         };
         prev_addr = addr;
 
-        if !matched {
+        let Some((lo, hi)) = range else { continue };
+        if lo >= hi || start >= hi || end <= lo {
             continue;
+        }
+        // The first overlapping entry must contain every byte, even in M-mode.
+        if start < lo || end > hi {
+            return Err(TrapInfo::new(access_fault(access), va));
         }
 
         // Locked entries apply to M-mode; unlocked entries only constrain S/U.
@@ -137,13 +134,13 @@ mod tests {
     fn mmode_allows_when_no_entries() {
         let h = Hart::new(0);
         // priv=M, no PMP entries → allow.
-        check(&h, 0x1000, 0x1000, AccessType::Load, PRIV_M).unwrap();
+        check(&h, 0x1000, 1, 0x1000, AccessType::Load, PRIV_M).unwrap();
     }
 
     #[test]
     fn umode_denies_when_no_entries() {
         let h = Hart::new(0);
-        let err = check(&h, 0x1000, 0x1000, AccessType::Load, PRIV_U).unwrap_err();
+        let err = check(&h, 0x1000, 1, 0x1000, AccessType::Load, PRIV_U).unwrap_err();
         assert_eq!(err.cause, Trap::LoadAccessFault.cause_code());
     }
 
@@ -154,14 +151,14 @@ mod tests {
         let cfg = (PMP_A_NAPOT << PMP_A_SHIFT) as u32; // R/W/X = 0, L = 0
         let h = hart_with_cfg0(cfg, 0x7fff_ffff);
         // M-mode skips because L=0.
-        check(&h, 0x1000, 0x1000, AccessType::Load, PRIV_M).unwrap();
+        check(&h, 0x1000, 1, 0x1000, AccessType::Load, PRIV_M).unwrap();
     }
 
     #[test]
     fn mmode_locked_entry_applies() {
         let cfg = ((PMP_A_NAPOT << PMP_A_SHIFT) | PMP_L) as u32; // L=1, no perms
         let h = hart_with_cfg0(cfg, 0x7fff_ffff);
-        let err = check(&h, 0x1000, 0x1000, AccessType::Load, PRIV_M).unwrap_err();
+        let err = check(&h, 0x1000, 1, 0x1000, AccessType::Load, PRIV_M).unwrap_err();
         assert_eq!(err.cause, Trap::LoadAccessFault.cause_code());
     }
 
@@ -171,10 +168,60 @@ mod tests {
         // pmpaddr = base>>2 | ((size>>3) - 1) → 0x2000_0000 | 0x1FF = 0x2000_01FF
         let cfg = ((PMP_A_NAPOT << PMP_A_SHIFT) | PMP_R | PMP_W | PMP_X) as u32;
         let h = hart_with_cfg0(cfg, 0x2000_01FF);
-        check(&h, 0x8000_0000, 0, AccessType::Load, PRIV_U).unwrap();
-        check(&h, 0x8000_0FFF, 0, AccessType::Store, PRIV_U).unwrap();
-        let err = check(&h, 0x8000_1000, 0, AccessType::Load, PRIV_U).unwrap_err();
+        check(&h, 0x8000_0000, 1, 0, AccessType::Load, PRIV_U).unwrap();
+        check(&h, 0x8000_0FFF, 1, 0, AccessType::Store, PRIV_U).unwrap();
+        let err = check(&h, 0x8000_1000, 1, 0, AccessType::Load, PRIV_U).unwrap_err();
         assert_eq!(err.cause, Trap::LoadAccessFault.cause_code());
+    }
+
+    #[test]
+    fn full_access_must_fit_first_overlapping_entry() {
+        let h = hart_with_cfg0(0x1f, 0xdff);
+        for (pa, len, allowed) in [
+            (0x3000, 4, true),
+            (0x3ffc, 4, true),
+            (0x3ffd, 4, false),
+            (0x2fff, 2, false),
+        ] {
+            assert_eq!(
+                check(&h, pa, len, 0x1234, AccessType::Load, PRIV_U).is_ok(),
+                allowed
+            );
+        }
+        let err = check(&h, 0x3fff, 4, 0x1234, AccessType::Store, PRIV_U).unwrap_err();
+        assert_eq!(err.cause, Trap::StoreAccessFault.cause_code());
+        assert_eq!(err.tval, 0x1234);
+    }
+
+    #[test]
+    fn later_entry_cannot_complete_partial_match() {
+        let mut h = hart_with_cfg0(0x1f1f, 0xdff);
+        h.csrs.write_raw(CSR_PMPADDR0 + 1, 0x7fffffff);
+        for privilege in [PRIV_U, PRIV_S, PRIV_M] {
+            assert!(check(&h, 0x3ffe, 4, 0, AccessType::Load, privilege).is_err());
+        }
+    }
+
+    #[test]
+    fn na4_checks_eight_byte_access() {
+        let h = hart_with_cfg0(0x17, 0x1000);
+        assert!(check(&h, 0x4000, 4, 0, AccessType::Load, PRIV_U).is_ok());
+        assert!(check(&h, 0x4000, 8, 0, AccessType::Load, PRIV_U).is_err());
+    }
+
+    #[test]
+    fn tor_endpoints_do_not_wrap_at_four_gib() {
+        let mut h = hart_with_cfg0(0x0f00, 0x3fffffff);
+        h.csrs.write_raw(CSR_PMPADDR0 + 1, 0x40000000);
+        assert!(check(&h, 0xfffffffc, 4, 0, AccessType::Load, PRIV_S).is_ok());
+        assert!(check(&h, 0xfffffffd, 4, 0, AccessType::Load, PRIV_S).is_err());
+    }
+
+    #[test]
+    fn reversed_tor_range_never_matches() {
+        let mut h = hart_with_cfg0(0x0800, 0x2000);
+        h.csrs.write_raw(CSR_PMPADDR0 + 1, 0x1000);
+        assert!(check(&h, 0x5000, 4, 0, AccessType::Load, PRIV_M).is_ok());
     }
 
     #[test]
@@ -192,9 +239,9 @@ mod tests {
         h.csrs.write_raw(CSR_PMPADDR0 + 1, 0x2000_0800);
 
         // PA inside entry 0 range, no perms → fault.
-        let err = check(&h, 0x8000_0000, 0, AccessType::Load, PRIV_S).unwrap_err();
+        let err = check(&h, 0x8000_0000, 1, 0, AccessType::Load, PRIV_S).unwrap_err();
         assert_eq!(err.cause, Trap::LoadAccessFault.cause_code());
         // PA inside entry 1 range, full perms → allow.
-        check(&h, 0x8000_1000, 0, AccessType::Load, PRIV_S).unwrap();
+        check(&h, 0x8000_1000, 1, 0, AccessType::Load, PRIV_S).unwrap();
     }
 }

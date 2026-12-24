@@ -2,3 +2,7 @@
 name = "rvsim-core"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+rustc_apfloat = "0.2.3"
+ieee-apsqrt = "0.1.1"

@@ -9,6 +9,9 @@ use crate::decode::Instruction;
 use crate::mem::Memory;
 use crate::mmu::AccessType;
 use crate::trap::{Trap, TrapInfo};
+use ieee_apsqrt::sqrt_accurate;
+use rustc_apfloat::ieee::{Double, Quad, Single};
+use rustc_apfloat::{Float, FloatConvert, Round, Status, StatusAnd};
 
 /// Execute one already-decoded instruction. `pc` is the address of this
 /// instruction (i.e. the value of PC before step() advanced it by the
@@ -459,49 +462,49 @@ pub fn execute<M: Memory>(
         // F extension — arithmetic
         Instruction::FaddS { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
-            let (r, flags) = f32_add(a, b);
+            let (r, flags) = f32_add(a, b, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FsubS { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
-            let (r, flags) = f32_sub(a, b);
+            let (r, flags) = f32_sub(a, b, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FmulS { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
-            let (r, flags) = f32_mul(a, b);
+            let (r, flags) = f32_mul(a, b, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FdivS { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
-            let (r, flags) = f32_div(a, b);
+            let (r, flags) = f32_div(a, b, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FsqrtS { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
-            let (r, flags) = f32_sqrt(a);
+            let (r, flags) = f32_sqrt(a, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -516,11 +519,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
             let c = f32::from_bits(hart.fregs.get_f32(rs3));
-            let (r, flags) = f32_fma(a, b, c);
+            let (r, flags) = f32_fma(a, b, c, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -533,11 +536,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
             let c = f32::from_bits(hart.fregs.get_f32(rs3));
-            let (r, flags) = f32_fma(a, b, -c);
+            let (r, flags) = f32_fma(a, b, -c, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -550,11 +553,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
             let c = f32::from_bits(hart.fregs.get_f32(rs3));
-            let (r, flags) = f32_fma(-a, b, c);
+            let (r, flags) = f32_fma(-a, b, c, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -567,11 +570,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f32::from_bits(hart.fregs.get_f32(rs1));
             let b = f32::from_bits(hart.fregs.get_f32(rs2));
             let c = f32::from_bits(hart.fregs.get_f32(rs3));
-            let (r, flags) = f32_fma(-a, b, -c);
+            let (r, flags) = f32_fma(-a, b, -c, round);
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -729,46 +732,17 @@ pub fn execute<M: Memory>(
         // F extension — convert float → int
         Instruction::FcvtWS { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let a = f32::from_bits(hart.fregs.get_f32(rs1));
-            let mut flags = 0u32;
-            let result = if a.is_nan() || a >= 2147483648.0f32 {
-                flags |= NV;
-                i32::MAX as u32
-            } else if a < -2147483648.0f32 {
-                flags |= NV;
-                i32::MIN as u32
-            } else {
-                let i = a as i32;
-                if i as f32 != a {
-                    flags |= NX;
-                }
-                i as u32
-            };
+            let round = resolve_rm(hart, rm)?;
+            let a = Single::from_bits(hart.fregs.get_f32(rs1) as u128);
+            let (result, flags) = float_to_int(a, round, true);
             hart.regs.set(rd, result);
             accrue_flags(hart, flags);
         }
         Instruction::FcvtWuS { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let a = f32::from_bits(hart.fregs.get_f32(rs1));
-            let mut flags = 0u32;
-            let result = if a.is_nan() || a >= 4294967296.0f32 {
-                flags |= NV;
-                u32::MAX
-            } else if a <= -1.0f32 {
-                flags |= NV;
-                0u32
-            } else if a < 0.0 && a > -1.0 {
-                flags |= NX;
-                0u32
-            } else {
-                let u = a as u32;
-                if u as f32 != a {
-                    flags |= NX;
-                }
-                u
-            };
+            let round = resolve_rm(hart, rm)?;
+            let a = Single::from_bits(hart.fregs.get_f32(rs1) as u128);
+            let (result, flags) = float_to_int(a, round, false);
             hart.regs.set(rd, result);
             accrue_flags(hart, flags);
         }
@@ -776,26 +750,18 @@ pub fn execute<M: Memory>(
         // F extension — convert int → float
         Instruction::FcvtSW { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let i = hart.regs.get(rs1) as i32;
-            let r = i as f32;
-            let mut flags = 0u32;
-            if r as i32 != i {
-                flags |= NX;
-            }
+            let (r, flags) = single_result(Single::from_i128_r(i as i128, round));
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FcvtSWu { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let u = hart.regs.get(rs1);
-            let r = u as f32;
-            let mut flags = 0u32;
-            if r as u32 != u {
-                flags |= NX;
-            }
+            let (r, flags) = single_result(Single::from_u128_r(u as u128, round));
             hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -815,37 +781,19 @@ pub fn execute<M: Memory>(
         // F/D — convert between S and D
         Instruction::FcvtSD { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let d = f64::from_bits(hart.fregs.get(rs1));
-            let mut flags = 0u32;
-            let rbits = if d.is_nan() {
-                if is_snan_f64(d) {
-                    flags |= NV;
-                }
-                0x7FC0_0000u32 // canonical f32 qNaN
-            } else {
-                let r = d as f32;
-                flags |= inexact_flags(r, d);
-                r.to_bits()
-            };
-            hart.fregs.set_f32(rd, rbits);
+            let round = resolve_rm(hart, rm)?;
+            let d = Double::from_bits(hart.fregs.get(rs1) as u128);
+            let (r, flags) = single_result(with_overflow(d.convert_r(round, &mut false), || d));
+            hart.fregs.set_f32(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FcvtDS { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let s = f32::from_bits(hart.fregs.get_f32(rs1));
-            let mut flags = 0u32;
-            let rbits = if s.is_nan() {
-                if is_snan_f32(s) {
-                    flags |= NV;
-                }
-                0x7FF8_0000_0000_0000u64 // canonical f64 qNaN
-            } else {
-                (s as f64).to_bits()
-            };
-            hart.fregs.set(rd, rbits);
+            let round = resolve_rm(hart, rm)?;
+            let s = Single::from_bits(hart.fregs.get_f32(rs1) as u128);
+            let (r, flags) = double_result(s.convert_r(round, &mut false));
+            hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
@@ -867,49 +815,49 @@ pub fn execute<M: Memory>(
         // D extension — arithmetic
         Instruction::FaddD { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
-            let (r, flags) = f64_add(a, b);
+            let (r, flags) = f64_add(a, b, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FsubD { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
-            let (r, flags) = f64_sub(a, b);
+            let (r, flags) = f64_sub(a, b, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FmulD { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
-            let (r, flags) = f64_mul(a, b);
+            let (r, flags) = f64_mul(a, b, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FdivD { rd, rs1, rs2, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
-            let (r, flags) = f64_div(a, b);
+            let (r, flags) = f64_div(a, b, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
         Instruction::FsqrtD { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
-            let (r, flags) = f64_sqrt(a);
+            let (r, flags) = f64_sqrt(a, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -924,11 +872,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
             let c = f64::from_bits(hart.fregs.get(rs3));
-            let (r, flags) = f64_fma(a, b, c);
+            let (r, flags) = f64_fma(a, b, c, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -941,11 +889,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
             let c = f64::from_bits(hart.fregs.get(rs3));
-            let (r, flags) = f64_fma(a, b, -c);
+            let (r, flags) = f64_fma(a, b, -c, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -958,11 +906,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
             let c = f64::from_bits(hart.fregs.get(rs3));
-            let (r, flags) = f64_fma(-a, b, c);
+            let (r, flags) = f64_fma(-a, b, c, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -975,11 +923,11 @@ pub fn execute<M: Memory>(
             rm,
         } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
+            let round = resolve_rm(hart, rm)?;
             let a = f64::from_bits(hart.fregs.get(rs1));
             let b = f64::from_bits(hart.fregs.get(rs2));
             let c = f64::from_bits(hart.fregs.get(rs3));
-            let (r, flags) = f64_fma(-a, b, -c);
+            let (r, flags) = f64_fma(-a, b, -c, round);
             hart.fregs.set(rd, r.to_bits());
             accrue_flags(hart, flags);
             mark_fs_dirty(hart);
@@ -1140,61 +1088,38 @@ pub fn execute<M: Memory>(
         // D extension — convert double → int
         Instruction::FcvtWD { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let a = f64::from_bits(hart.fregs.get(rs1));
-            let mut flags = 0u32;
-            let result = if a.is_nan() || a >= 2147483648.0 {
-                flags |= NV;
-                i32::MAX as u32
-            } else if a <= -2147483649.0 {
-                flags |= NV;
-                i32::MIN as u32
-            } else {
-                let i = a as i32;
-                if i as f64 != a {
-                    flags |= NX;
-                }
-                i as u32
-            };
+            let round = resolve_rm(hart, rm)?;
+            let a = Double::from_bits(hart.fregs.get(rs1) as u128);
+            let (result, flags) = float_to_int(a, round, true);
             hart.regs.set(rd, result);
             accrue_flags(hart, flags);
         }
         Instruction::FcvtWuD { rd, rs1, rm } => {
             check_fs(hart)?;
-            resolve_rm(hart, rm)?;
-            let a = f64::from_bits(hart.fregs.get(rs1));
-            let mut flags = 0u32;
-            let result = if a.is_nan() || a >= 4294967296.0 {
-                flags |= NV;
-                u32::MAX
-            } else if a <= -1.0 {
-                flags |= NV;
-                0u32
-            } else if a < 0.0 {
-                flags |= NX;
-                0u32
-            } else {
-                let u = a as u32;
-                if u as f64 != a {
-                    flags |= NX;
-                }
-                u
-            };
+            let round = resolve_rm(hart, rm)?;
+            let a = Double::from_bits(hart.fregs.get(rs1) as u128);
+            let (result, flags) = float_to_int(a, round, false);
             hart.regs.set(rd, result);
             accrue_flags(hart, flags);
         }
 
         // D extension — convert int → double (always exact for 32-bit ints)
-        Instruction::FcvtDW { rd, rs1, rm: _ } => {
+        Instruction::FcvtDW { rd, rs1, rm } => {
             check_fs(hart)?;
+            let round = resolve_rm(hart, rm)?;
             let i = hart.regs.get(rs1) as i32;
-            hart.fregs.set(rd, (i as f64).to_bits());
+            let (r, flags) = double_result(Double::from_i128_r(i as i128, round));
+            hart.fregs.set(rd, r.to_bits());
+            accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
-        Instruction::FcvtDWu { rd, rs1, rm: _ } => {
+        Instruction::FcvtDWu { rd, rs1, rm } => {
             check_fs(hart)?;
+            let round = resolve_rm(hart, rm)?;
             let u = hart.regs.get(rs1);
-            hart.fregs.set(rd, (u as f64).to_bits());
+            let (r, flags) = double_result(Double::from_u128_r(u as u128, round));
+            hart.fregs.set(rd, r.to_bits());
+            accrue_flags(hart, flags);
             mark_fs_dirty(hart);
         }
 
@@ -1326,16 +1251,20 @@ fn accrue_flags(hart: &mut Hart, flags: u32) {
     }
 }
 
-fn resolve_rm(hart: &Hart, rm: u8) -> Result<u8, TrapInfo> {
+fn resolve_rm(hart: &Hart, rm: u8) -> Result<Round, TrapInfo> {
     let effective = if rm == 7 {
         (hart.csrs.read_raw(CSR_FCSR) >> 5) as u8 & 0x7
     } else {
         rm
     };
-    if effective >= 5 {
-        return Err(Trap::IllegalInstruction.into());
+    match effective {
+        0 => Ok(Round::NearestTiesToEven),
+        1 => Ok(Round::TowardZero),
+        2 => Ok(Round::TowardNegative),
+        3 => Ok(Round::TowardPositive),
+        4 => Ok(Round::NearestTiesToAway),
+        _ => Err(Trap::IllegalInstruction.into()),
     }
-    Ok(effective)
 }
 
 fn is_snan_f32(v: f32) -> bool {
@@ -1399,111 +1328,141 @@ fn classify_f32(v: f32) -> u32 {
     }
 }
 
-fn nan_check_2(a: f32, b: f32, r: f32) -> u32 {
-    if r.is_nan() {
-        if is_snan_f32(a) || is_snan_f32(b) || (!a.is_nan() && !b.is_nan()) {
-            NV
-        } else {
-            0
-        }
-    } else {
-        0
-    }
-}
-
-fn inexact_flags(r: f32, exact: f64) -> u32 {
-    let mut flags = 0u32;
-    if r.is_infinite() && exact.is_finite() {
-        flags |= OF | NX;
-    } else if r.is_finite() {
-        if r as f64 != exact {
-            flags |= NX;
-        }
-        if r.is_subnormal() && exact != 0.0 {
-            flags |= UF;
+fn status_flags(status: Status) -> u32 {
+    let mut flags = 0;
+    for (exception, flag) in [
+        (Status::INVALID_OP, NV),
+        (Status::DIV_BY_ZERO, DZ),
+        (Status::OVERFLOW, OF),
+        (Status::UNDERFLOW, UF),
+        (Status::INEXACT, NX),
+    ] {
+        if status.contains(exception) {
+            flags |= flag;
         }
     }
     flags
 }
 
-fn f32_add(a: f32, b: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a + b);
-    let mut flags = nan_check_2(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        flags |= inexact_flags(r, a as f64 + b as f64);
-    }
-    (r, flags)
+fn single_result(result: StatusAnd<Single>) -> (f32, u32) {
+    (
+        canonicalize_f32(f32::from_bits(result.value.to_bits() as u32)),
+        status_flags(result.status),
+    )
 }
 
-fn f32_sub(a: f32, b: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a - b);
-    let mut flags = nan_check_2(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        flags |= inexact_flags(r, a as f64 - b as f64);
-    }
-    (r, flags)
+fn double_result(result: StatusAnd<Double>) -> (f64, u32) {
+    (
+        canonicalize_f64(f64::from_bits(result.value.to_bits() as u64)),
+        status_flags(result.status),
+    )
 }
 
-fn f32_mul(a: f32, b: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a * b);
-    let mut flags = nan_check_2(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        flags |= inexact_flags(r, a as f64 * b as f64);
-    }
-    (r, flags)
-}
-
-fn f32_div(a: f32, b: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a / b);
-    let mut flags = 0u32;
-    if r.is_nan() {
-        if is_snan_f32(a) || is_snan_f32(b) || (!a.is_nan() && !b.is_nan()) {
-            flags |= NV;
-        }
-    } else if b == 0.0 && !a.is_nan() {
-        if a == 0.0 {
-            flags |= NV;
-        } else {
-            flags |= DZ;
-        }
-    } else if !r.is_nan() {
-        flags |= inexact_flags(r, a as f64 / b as f64);
-    }
-    (r, flags)
-}
-
-fn f32_sqrt(a: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a.sqrt());
-    let mut flags = 0u32;
+fn float_to_int<F: Float>(a: F, round: Round, signed: bool) -> (u32, u32) {
     if a.is_nan() {
-        if is_snan_f32(a) {
-            flags |= NV;
-        }
-    } else if a.is_sign_negative() && a != 0.0 {
-        flags |= NV;
-    } else if !r.is_nan() && !r.is_infinite() {
-        let exact = (a as f64).sqrt();
-        flags |= inexact_flags(r, exact);
+        return (if signed { i32::MAX as u32 } else { u32::MAX }, NV);
     }
-    (r, flags)
+    let result = if signed {
+        a.to_i128_r(32, round, &mut false).map(|v| v as u32)
+    } else {
+        a.to_u128_r(32, round, &mut false).map(|v| v as u32)
+    };
+    (result.value, status_flags(result.status))
 }
 
-fn f32_fma(a: f32, b: f32, c: f32) -> (f32, u32) {
-    let r = canonicalize_f32(a.mul_add(b, c));
-    let mut flags = 0u32;
-    if r.is_nan() {
-        if is_snan_f32(a)
-            || is_snan_f32(b)
-            || is_snan_f32(c)
-            || (!a.is_nan() && !b.is_nan() && !c.is_nan())
-        {
-            flags |= NV;
-        }
-    } else {
-        let exact = (a as f64).mul_add(b as f64, c as f64);
-        flags |= inexact_flags(r, exact);
+fn with_overflow<F: Float, W: Float>(
+    mut result: StatusAnd<F>,
+    wide: impl FnOnce() -> W,
+) -> StatusAnd<F> {
+    // APFloat omits OVERFLOW when directed rounding saturates to a finite value.
+    if result.value.is_largest()
+        && result.status.contains(Status::INEXACT)
+        && !result.status.contains(Status::OVERFLOW)
+        && wide().ilogb() > F::MAX_EXP
+    {
+        result.status |= Status::OVERFLOW;
     }
-    (r, flags)
+    result
+}
+
+fn float_binary<F: Float + FloatConvert<W>, W: Float>(
+    a: F,
+    b: F,
+    round: Round,
+    op: fn(F, F, Round) -> StatusAnd<F>,
+    wide_op: fn(W, W, Round) -> StatusAnd<W>,
+) -> StatusAnd<F> {
+    with_overflow(op(a, b, round), || {
+        let a = a.convert(&mut false).value;
+        let b = b.convert(&mut false).value;
+        wide_op(a, b, Round::TowardZero).value
+    })
+}
+
+fn float_fma<F: Float + FloatConvert<W>, W: Float>(a: F, b: F, c: F, round: Round) -> StatusAnd<F> {
+    with_overflow(a.mul_add_r(b, c, round), || {
+        let a: W = a.convert(&mut false).value;
+        let b = b.convert(&mut false).value;
+        let c = c.convert(&mut false).value;
+        a.mul_add_r(b, c, Round::TowardZero).value
+    })
+}
+
+fn f32_add(a: f32, b: f32, round: Round) -> (f32, u32) {
+    single_result(float_binary(
+        Single::from_bits(a.to_bits() as u128),
+        Single::from_bits(b.to_bits() as u128),
+        round,
+        Single::add_r,
+        Double::add_r,
+    ))
+}
+
+fn f32_sub(a: f32, b: f32, round: Round) -> (f32, u32) {
+    single_result(float_binary(
+        Single::from_bits(a.to_bits() as u128),
+        Single::from_bits(b.to_bits() as u128),
+        round,
+        Single::sub_r,
+        Double::sub_r,
+    ))
+}
+
+fn f32_mul(a: f32, b: f32, round: Round) -> (f32, u32) {
+    single_result(float_binary(
+        Single::from_bits(a.to_bits() as u128),
+        Single::from_bits(b.to_bits() as u128),
+        round,
+        Single::mul_r,
+        Double::mul_r,
+    ))
+}
+
+fn f32_div(a: f32, b: f32, round: Round) -> (f32, u32) {
+    single_result(float_binary(
+        Single::from_bits(a.to_bits() as u128),
+        Single::from_bits(b.to_bits() as u128),
+        round,
+        Single::div_r,
+        Double::div_r,
+    ))
+}
+
+fn f32_sqrt(a: f32, round: Round) -> (f32, u32) {
+    let (result, _) = sqrt_accurate(a.to_bits(), round);
+    (
+        canonicalize_f32(f32::from_bits(result.value)),
+        status_flags(result.status),
+    )
+}
+
+fn f32_fma(a: f32, b: f32, c: f32, round: Round) -> (f32, u32) {
+    single_result(float_fma::<Single, Double>(
+        Single::from_bits(a.to_bits() as u128),
+        Single::from_bits(b.to_bits() as u128),
+        Single::from_bits(c.to_bits() as u128),
+        round,
+    ))
 }
 
 fn is_snan_f64(v: f64) -> bool {
@@ -1550,137 +1509,61 @@ fn classify_f64(v: f64) -> u32 {
     }
 }
 
-fn nan_check_2_f64(a: f64, b: f64, r: f64) -> u32 {
-    if r.is_nan() {
-        if is_snan_f64(a) || is_snan_f64(b) || (!a.is_nan() && !b.is_nan()) {
-            NV
-        } else {
-            0
-        }
-    } else {
-        0
-    }
+fn f64_add(a: f64, b: f64, round: Round) -> (f64, u32) {
+    double_result(float_binary(
+        Double::from_bits(a.to_bits() as u128),
+        Double::from_bits(b.to_bits() as u128),
+        round,
+        Double::add_r,
+        Quad::add_r,
+    ))
 }
 
-fn f64_flags_finite(r: f64) -> u32 {
-    if r.is_subnormal() && r != 0.0 {
-        UF
-    } else {
-        0
-    }
+fn f64_sub(a: f64, b: f64, round: Round) -> (f64, u32) {
+    double_result(float_binary(
+        Double::from_bits(a.to_bits() as u128),
+        Double::from_bits(b.to_bits() as u128),
+        round,
+        Double::sub_r,
+        Quad::sub_r,
+    ))
 }
 
-fn f64_add(a: f64, b: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a + b);
-    let mut flags = nan_check_2_f64(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        if r.is_infinite() && a.is_finite() && b.is_finite() {
-            flags |= OF | NX;
-        } else if r.is_finite() {
-            flags |= f64_flags_finite(r);
-            if (-r).mul_add(1.0, a) + b != 0.0 {
-                flags |= NX;
-            }
-        }
-    }
-    (r, flags)
+fn f64_mul(a: f64, b: f64, round: Round) -> (f64, u32) {
+    double_result(float_binary(
+        Double::from_bits(a.to_bits() as u128),
+        Double::from_bits(b.to_bits() as u128),
+        round,
+        Double::mul_r,
+        Quad::mul_r,
+    ))
 }
 
-fn f64_sub(a: f64, b: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a - b);
-    let mut flags = nan_check_2_f64(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        if r.is_infinite() && a.is_finite() && b.is_finite() {
-            flags |= OF | NX;
-        } else if r.is_finite() {
-            flags |= f64_flags_finite(r);
-            if (-r).mul_add(1.0, a) - b != 0.0 {
-                flags |= NX;
-            }
-        }
-    }
-    (r, flags)
+fn f64_div(a: f64, b: f64, round: Round) -> (f64, u32) {
+    double_result(float_binary(
+        Double::from_bits(a.to_bits() as u128),
+        Double::from_bits(b.to_bits() as u128),
+        round,
+        Double::div_r,
+        Quad::div_r,
+    ))
 }
 
-fn f64_mul(a: f64, b: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a * b);
-    let mut flags = nan_check_2_f64(a, b, r);
-    if flags == 0 && !r.is_nan() {
-        if r.is_infinite() && a.is_finite() && b.is_finite() {
-            flags |= OF | NX;
-        } else if r.is_finite() {
-            flags |= f64_flags_finite(r);
-            if a.mul_add(b, -r) != 0.0 {
-                flags |= NX;
-            }
-        }
-    }
-    (r, flags)
+fn f64_sqrt(a: f64, round: Round) -> (f64, u32) {
+    let (result, _) = sqrt_accurate(a.to_bits(), round);
+    (
+        canonicalize_f64(f64::from_bits(result.value)),
+        status_flags(result.status),
+    )
 }
 
-fn f64_div(a: f64, b: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a / b);
-    let mut flags = 0u32;
-    if r.is_nan() {
-        if is_snan_f64(a) || is_snan_f64(b) || (!a.is_nan() && !b.is_nan()) {
-            flags |= NV;
-        }
-    } else if b == 0.0 && !a.is_nan() {
-        if a == 0.0 {
-            flags |= NV;
-        } else {
-            flags |= DZ;
-        }
-    } else if r.is_infinite() && a.is_finite() && b.is_finite() {
-        flags |= OF | NX;
-    } else if r.is_finite() {
-        flags |= f64_flags_finite(r);
-        if r.mul_add(b, -a) != 0.0 {
-            flags |= NX;
-        }
-    }
-    (r, flags)
-}
-
-fn f64_sqrt(a: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a.sqrt());
-    let mut flags = 0u32;
-    if a.is_nan() {
-        if is_snan_f64(a) {
-            flags |= NV;
-        }
-    } else if a.is_sign_negative() && a != 0.0 {
-        flags |= NV;
-    } else if r.is_finite() {
-        flags |= f64_flags_finite(r);
-        if r.mul_add(r, -a) != 0.0 {
-            flags |= NX;
-        }
-    }
-    (r, flags)
-}
-
-fn f64_fma(a: f64, b: f64, c: f64) -> (f64, u32) {
-    let r = canonicalize_f64(a.mul_add(b, c));
-    let mut flags = 0u32;
-    if r.is_nan() {
-        if is_snan_f64(a)
-            || is_snan_f64(b)
-            || is_snan_f64(c)
-            || (!a.is_nan() && !b.is_nan() && !c.is_nan())
-        {
-            flags |= NV;
-        }
-    } else if r.is_infinite() && a.is_finite() && b.is_finite() && c.is_finite() {
-        flags |= OF | NX;
-    } else if r.is_finite() {
-        flags |= f64_flags_finite(r);
-        let residual = a.mul_add(b, -r) + c;
-        if residual != 0.0 {
-            flags |= NX;
-        }
-    }
-    (r, flags)
+fn f64_fma(a: f64, b: f64, c: f64, round: Round) -> (f64, u32) {
+    double_result(float_fma::<Double, Quad>(
+        Double::from_bits(a.to_bits() as u128),
+        Double::from_bits(b.to_bits() as u128),
+        Double::from_bits(c.to_bits() as u128),
+        round,
+    ))
 }
 
 /// AMO helper: translate twice (Load then Store), read, compute new value, write.
@@ -1699,10 +1582,719 @@ where
         return Err(TrapInfo::new(Trap::StoreAddressMisaligned, va));
     }
     hart.reservation = None;
-    let pa_load = hart.translate(mem, va, AccessType::Load)?;
-    let pa_store = hart.translate(mem, va, AccessType::Store)?;
+    let pa_load = hart.translate_sized(mem, va, AccessType::Load, 4)?;
+    let pa_store = hart.translate_sized(mem, va, AccessType::Store, 4)?;
     let old = mem.read32(pa_load)?;
     let new = op(old);
     mem.write32(pa_store, new)?;
     Ok(old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyMemory;
+    impl Memory for EmptyMemory {
+        fn read8(&self, _: u32) -> Result<u8, Trap> {
+            unreachable!()
+        }
+        fn read16(&self, _: u32) -> Result<u16, Trap> {
+            unreachable!()
+        }
+        fn read32(&self, _: u32) -> Result<u32, Trap> {
+            unreachable!()
+        }
+        fn write8(&mut self, _: u32, _: u8) -> Result<(), Trap> {
+            unreachable!()
+        }
+        fn write16(&mut self, _: u32, _: u16) -> Result<(), Trap> {
+            unreachable!()
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), Trap> {
+            unreachable!()
+        }
+    }
+
+    fn fp_hart(mode: u8) -> Hart {
+        let mut hart = Hart::new(0);
+        hart.csrs.write_raw(CSR_MSTATUS, 2 << 13);
+        hart.csrs.write_raw(CSR_FCSR, u32::from(mode) << 5);
+        hart
+    }
+
+    fn run(hart: &mut Hart, inst: Instruction) {
+        execute(hart, &mut EmptyMemory, inst, 0).unwrap();
+    }
+
+    #[test]
+    fn single_arithmetic_honors_all_static_and_dynamic_rounding_modes() {
+        for dynamic in [false, true] {
+            for mode in 0..5 {
+                let rm = if dynamic { 7 } else { mode };
+                let add =
+                    [0x3f800000, 0x3f800000, 0x3f800000, 0x3f800001, 0x3f800001][mode as usize];
+                let sub =
+                    [0x3f800000, 0x3f7fffff, 0x3f7fffff, 0x3f800000, 0x3f800000][mode as usize];
+                let mul =
+                    [0x3f800002, 0x3f800002, 0x3f800002, 0x3f800003, 0x3f800002][mode as usize];
+                let div =
+                    [0x3eaaaaab, 0x3eaaaaaa, 0x3eaaaaaa, 0x3eaaaaab, 0x3eaaaaab][mode as usize];
+                let sqrt =
+                    [0x3fb504f3, 0x3fb504f3, 0x3fb504f3, 0x3fb504f4, 0x3fb504f3][mode as usize];
+                let cases = [
+                    (
+                        Instruction::FaddS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3f800000, 0x33800000, 0],
+                        add,
+                    ),
+                    (
+                        Instruction::FsubS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3f800000, 0x33000000, 0],
+                        sub,
+                    ),
+                    (
+                        Instruction::FmulS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3f800001, 0x3f800001, 0],
+                        mul,
+                    ),
+                    (
+                        Instruction::FdivS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3f800000, 0x40400000, 0],
+                        div,
+                    ),
+                    (
+                        Instruction::FsqrtS { rd: 4, rs1: 1, rm },
+                        [0x40000000, 0, 0],
+                        sqrt,
+                    ),
+                    (
+                        Instruction::FmaddS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0x3f800000, 0x3f800000, 0x33800000],
+                        add,
+                    ),
+                    (
+                        Instruction::FmsubS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0x3f800000, 0x3f800000, 0xb3800000],
+                        add,
+                    ),
+                    (
+                        Instruction::FnmsubS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0xbf800000, 0x3f800000, 0x33800000],
+                        add,
+                    ),
+                    (
+                        Instruction::FnmaddS {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0xbf800000, 0x3f800000, 0xb3800000],
+                        add,
+                    ),
+                ];
+                for (inst, inputs, expected) in cases {
+                    let mut hart = fp_hart(mode);
+                    for (i, bits) in inputs.into_iter().enumerate() {
+                        hart.fregs.set_f32((i + 1) as u8, bits);
+                    }
+                    run(&mut hart, inst);
+                    assert_eq!(hart.fregs.get_f32(4), expected, "{inst:?}, mode={mode}");
+                    assert_eq!(
+                        hart.csrs.read_raw(CSR_FCSR),
+                        (u32::from(mode) << 5) | NX,
+                        "{inst:?}"
+                    );
+                    assert_eq!(hart.fregs.get(4) >> 32, u32::MAX as u64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn double_arithmetic_honors_all_static_and_dynamic_rounding_modes() {
+        for dynamic in [false, true] {
+            for mode in 0..5 {
+                let rm = if dynamic { 7 } else { mode };
+                let add = [
+                    0x3ff0000000000000,
+                    0x3ff0000000000000,
+                    0x3ff0000000000000,
+                    0x3ff0000000000001,
+                    0x3ff0000000000001,
+                ][mode as usize];
+                let sub = [
+                    0x3ff0000000000000,
+                    0x3fefffffffffffff,
+                    0x3fefffffffffffff,
+                    0x3ff0000000000000,
+                    0x3ff0000000000000,
+                ][mode as usize];
+                let mul = [
+                    0x3ff0000000000002,
+                    0x3ff0000000000002,
+                    0x3ff0000000000002,
+                    0x3ff0000000000003,
+                    0x3ff0000000000002,
+                ][mode as usize];
+                let div = [
+                    0x3fd5555555555555,
+                    0x3fd5555555555555,
+                    0x3fd5555555555555,
+                    0x3fd5555555555556,
+                    0x3fd5555555555555,
+                ][mode as usize];
+                let sqrt = [
+                    0x3ff6a09e667f3bcd,
+                    0x3ff6a09e667f3bcc,
+                    0x3ff6a09e667f3bcc,
+                    0x3ff6a09e667f3bcd,
+                    0x3ff6a09e667f3bcd,
+                ][mode as usize];
+                let cases = [
+                    (
+                        Instruction::FaddD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3ff0000000000000, 0x3ca0000000000000, 0],
+                        add,
+                    ),
+                    (
+                        Instruction::FsubD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3ff0000000000000, 0x3c90000000000000, 0],
+                        sub,
+                    ),
+                    (
+                        Instruction::FmulD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3ff0000000000001, 0x3ff0000000000001, 0],
+                        mul,
+                    ),
+                    (
+                        Instruction::FdivD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rm,
+                        },
+                        [0x3ff0000000000000, 0x4008000000000000, 0],
+                        div,
+                    ),
+                    (
+                        Instruction::FsqrtD { rd: 4, rs1: 1, rm },
+                        [0x4000000000000000, 0, 0],
+                        sqrt,
+                    ),
+                    (
+                        Instruction::FmaddD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0x3ff0000000000000, 0x3ff0000000000000, 0x3ca0000000000000],
+                        add,
+                    ),
+                    (
+                        Instruction::FmsubD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0x3ff0000000000000, 0x3ff0000000000000, 0xbca0000000000000],
+                        add,
+                    ),
+                    (
+                        Instruction::FnmsubD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0xbff0000000000000, 0x3ff0000000000000, 0x3ca0000000000000],
+                        add,
+                    ),
+                    (
+                        Instruction::FnmaddD {
+                            rd: 4,
+                            rs1: 1,
+                            rs2: 2,
+                            rs3: 3,
+                            rm,
+                        },
+                        [0xbff0000000000000, 0x3ff0000000000000, 0xbca0000000000000],
+                        add,
+                    ),
+                ];
+                for (inst, inputs, expected) in cases {
+                    let mut hart = fp_hart(mode);
+                    for (i, bits) in inputs.into_iter().enumerate() {
+                        hart.fregs.set((i + 1) as u8, bits);
+                    }
+                    run(&mut hart, inst);
+                    assert_eq!(hart.fregs.get(4), expected, "{inst:?}, mode={mode}");
+                    assert_eq!(
+                        hart.csrs.read_raw(CSR_FCSR),
+                        (u32::from(mode) << 5) | NX,
+                        "{inst:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_to_integer_honors_signed_unsigned_and_dynamic_rounding() {
+        for dynamic in [false, true] {
+            for mode in 0..5 {
+                let rm = if dynamic { 7 } else { mode };
+                for (value, expected) in [
+                    (1.5f64, [2i32, 1, 1, 2, 2]),
+                    (2.5, [2, 2, 2, 3, 3]),
+                    (-1.5, [-2, -1, -2, -1, -2]),
+                ] {
+                    for single in [false, true] {
+                        let mut hart = fp_hart(mode);
+                        let inst = if single {
+                            hart.fregs.set_f32(1, (value as f32).to_bits());
+                            Instruction::FcvtWS { rd: 4, rs1: 1, rm }
+                        } else {
+                            hart.fregs.set(1, value.to_bits());
+                            Instruction::FcvtWD { rd: 4, rs1: 1, rm }
+                        };
+                        run(&mut hart, inst);
+                        assert_eq!(
+                            hart.regs.get(4),
+                            expected[mode as usize] as u32,
+                            "{inst:?}, value={value}"
+                        );
+                        assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, NX);
+                    }
+                }
+                for single in [false, true] {
+                    let mut hart = fp_hart(mode);
+                    let inst = if single {
+                        hart.fregs.set_f32(1, (-0.5f32).to_bits());
+                        Instruction::FcvtWuS { rd: 4, rs1: 1, rm }
+                    } else {
+                        hart.fregs.set(1, (-0.5f64).to_bits());
+                        Instruction::FcvtWuD { rd: 4, rs1: 1, rm }
+                    };
+                    run(&mut hart, inst);
+                    assert_eq!(hart.regs.get(4), 0);
+                    assert_eq!(
+                        hart.csrs.read_raw(CSR_FCSR) & 0x1f,
+                        [NX, NX, NV, NX, NV][mode as usize]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_conversion_saturates_after_rounding() {
+        for mode in 0..5 {
+            for (value, unsigned, result, flags) in [
+                (
+                    2147483647.5f64,
+                    false,
+                    i32::MAX as u32,
+                    [NV, NX, NX, NV, NV],
+                ),
+                (
+                    -2147483648.5f64,
+                    false,
+                    i32::MIN as u32,
+                    [NX, NX, NV, NX, NV],
+                ),
+                (4294967295.5f64, true, u32::MAX, [NV, NX, NX, NV, NV]),
+            ] {
+                let mut hart = fp_hart(mode);
+                hart.fregs.set(1, value.to_bits());
+                let inst = if unsigned {
+                    Instruction::FcvtWuD {
+                        rd: 4,
+                        rs1: 1,
+                        rm: mode,
+                    }
+                } else {
+                    Instruction::FcvtWD {
+                        rd: 4,
+                        rs1: 1,
+                        rm: mode,
+                    }
+                };
+                run(&mut hart, inst);
+                assert_eq!(hart.regs.get(4), result);
+                assert_eq!(
+                    hart.csrs.read_raw(CSR_FCSR) & 0x1f,
+                    flags[mode as usize],
+                    "value={value}, mode={mode}"
+                );
+            }
+        }
+        for single in [false, true] {
+            for unsigned in [false, true] {
+                for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    let mut hart = fp_hart(0);
+                    let inst = match (single, unsigned) {
+                        (true, false) => Instruction::FcvtWS {
+                            rd: 4,
+                            rs1: 1,
+                            rm: 0,
+                        },
+                        (true, true) => Instruction::FcvtWuS {
+                            rd: 4,
+                            rs1: 1,
+                            rm: 0,
+                        },
+                        (false, false) => Instruction::FcvtWD {
+                            rd: 4,
+                            rs1: 1,
+                            rm: 0,
+                        },
+                        (false, true) => Instruction::FcvtWuD {
+                            rd: 4,
+                            rs1: 1,
+                            rm: 0,
+                        },
+                    };
+                    if single {
+                        hart.fregs.set_f32(1, (value as f32).to_bits());
+                    } else {
+                        hart.fregs.set(1, value.to_bits());
+                    }
+                    run(&mut hart, inst);
+                    let expected = if value == f64::NEG_INFINITY {
+                        if unsigned {
+                            0
+                        } else {
+                            i32::MIN as u32
+                        }
+                    } else if unsigned {
+                        u32::MAX
+                    } else {
+                        i32::MAX as u32
+                    };
+                    assert_eq!(hart.regs.get(4), expected);
+                    assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, NV);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_to_float_and_precision_conversion_honor_rounding() {
+        for dynamic in [false, true] {
+            for mode in 0..5 {
+                let rm = if dynamic { 7 } else { mode };
+                for unsigned in [false, true] {
+                    let mut hart = fp_hart(mode);
+                    hart.regs.set(1, 16777217);
+                    let inst = if unsigned {
+                        Instruction::FcvtSWu { rd: 4, rs1: 1, rm }
+                    } else {
+                        Instruction::FcvtSW { rd: 4, rs1: 1, rm }
+                    };
+                    run(&mut hart, inst);
+                    assert_eq!(
+                        hart.fregs.get_f32(4),
+                        [0x4b800000, 0x4b800000, 0x4b800000, 0x4b800001, 0x4b800001][mode as usize]
+                    );
+                    assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, NX);
+                }
+                let mut hart = fp_hart(mode);
+                hart.fregs.set(1, (1.0 + 2.0f64.powi(-24)).to_bits());
+                run(&mut hart, Instruction::FcvtSD { rd: 4, rs1: 1, rm });
+                assert_eq!(
+                    hart.fregs.get_f32(4),
+                    [0x3f800000, 0x3f800000, 0x3f800000, 0x3f800001, 0x3f800001][mode as usize]
+                );
+                assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, NX);
+                for unsigned in [false, true] {
+                    let mut hart = fp_hart(mode);
+                    hart.regs.set(1, u32::MAX);
+                    let inst = if unsigned {
+                        Instruction::FcvtDWu { rd: 4, rs1: 1, rm }
+                    } else {
+                        Instruction::FcvtDW { rd: 4, rs1: 1, rm }
+                    };
+                    run(&mut hart, inst);
+                    assert_eq!(
+                        hart.fregs.get(4),
+                        if unsigned {
+                            (u32::MAX as f64).to_bits()
+                        } else {
+                            (-1.0f64).to_bits()
+                        }
+                    );
+                    assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, 0);
+                }
+                let mut hart = fp_hart(mode);
+                hart.fregs.set_f32(1, 1);
+                run(&mut hart, Instruction::FcvtDS { rd: 4, rs1: 1, rm });
+                assert_eq!(hart.fregs.get(4), 2.0f64.powi(-149).to_bits());
+                assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fused_operations_round_only_once() {
+        let mut hart = fp_hart(0);
+        hart.fregs.set_f32(1, 0x3f800001);
+        hart.fregs.set_f32(2, 0x3f7ffffe);
+        hart.fregs.set_f32(3, 0x3f800000);
+        run(
+            &mut hart,
+            Instruction::FmsubS {
+                rd: 4,
+                rs1: 1,
+                rs2: 2,
+                rs3: 3,
+                rm: 0,
+            },
+        );
+        assert_eq!(hart.fregs.get_f32(4), 0xa8800000);
+        assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, 0);
+        hart.fregs.set(1, 0x3ff0000000000001);
+        hart.fregs.set(2, 0x3feffffffffffffe);
+        hart.fregs.set(3, 0x3ff0000000000000);
+        run(
+            &mut hart,
+            Instruction::FmsubD {
+                rd: 4,
+                rs1: 1,
+                rs2: 2,
+                rs3: 3,
+                rm: 0,
+            },
+        );
+        assert_eq!(hart.fregs.get(4), 0xb970000000000000);
+        assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, 0);
+    }
+
+    #[test]
+    fn floating_point_flags_and_special_values_are_preserved() {
+        for mode in 0..5 {
+            let round = resolve_rm(&fp_hart(mode), mode).unwrap();
+            let (s, flags) = f32_add(1.0, -1.0, round);
+            assert_eq!(s.to_bits(), if mode == 2 { 0x80000000 } else { 0 });
+            assert_eq!(flags, 0);
+            let (d, flags) = f64_add(1.0, -1.0, round);
+            assert_eq!(d.to_bits(), if mode == 2 { 0x8000000000000000 } else { 0 });
+            assert_eq!(flags, 0);
+            assert_eq!(f32_sqrt(-0.0, round).0.to_bits(), 0x80000000);
+            assert_eq!(f64_sqrt(-0.0, round).0.to_bits(), 0x8000000000000000);
+            assert_eq!(f32_sqrt(4.0, round), (2.0, 0));
+            assert_eq!(f64_sqrt(4.0, round), (2.0, 0));
+            assert_eq!(f32_mul(f32::MIN_POSITIVE, 0.5, round).1, 0);
+            assert_eq!(f64_mul(f64::MIN_POSITIVE, 0.5, round).1, 0);
+            assert_eq!(f32_mul(f32::from_bits(1), 0.5, round).1, UF | NX);
+            assert_eq!(f64_mul(f64::from_bits(1), 0.5, round).1, UF | NX);
+            assert_eq!(f32_mul(f32::MAX, 2.0, round).1, OF | NX);
+            assert_eq!(f64_mul(f64::MAX, 2.0, round).1, OF | NX);
+        }
+        let round = Round::NearestTiesToEven;
+        assert_eq!(f32_div(1.0, 0.0, round), (f32::INFINITY, DZ));
+        assert_eq!(f64_div(1.0, 0.0, round), (f64::INFINITY, DZ));
+        for (value, flag) in [
+            (f32::from_bits(0x7f800001), NV),
+            (f32::from_bits(0x7fc12345), 0),
+            (-1.0, NV),
+        ] {
+            let (r, flags) = f32_sqrt(value, round);
+            assert_eq!(r.to_bits(), 0x7fc00000);
+            assert_eq!(flags, flag);
+        }
+        for (value, flag) in [
+            (f64::from_bits(0x7ff0000000000001), NV),
+            (f64::from_bits(0x7ff8123456789abc), 0),
+            (-1.0, NV),
+        ] {
+            let (r, flags) = f64_sqrt(value, round);
+            assert_eq!(r.to_bits(), 0x7ff8000000000000);
+            assert_eq!(flags, flag);
+        }
+        let mut hart = fp_hart(3);
+        hart.csrs.write_raw(CSR_FCSR, (3 << 5) | DZ);
+        hart.fregs.set_f32(1, 1.0f32.to_bits());
+        hart.fregs.set_f32(2, 0x33800000);
+        run(
+            &mut hart,
+            Instruction::FaddS {
+                rd: 4,
+                rs1: 1,
+                rs2: 2,
+                rm: 7,
+            },
+        );
+        assert_eq!(hart.csrs.read_raw(CSR_FCSR), (3 << 5) | DZ | NX);
+    }
+
+    #[test]
+    fn directed_overflow_and_near_overflow_report_distinct_flags() {
+        for mode in 0..5 {
+            let round = resolve_rm(&fp_hart(mode), mode).unwrap();
+            for sign in [1.0, -1.0] {
+                let (s, flags) = f32_mul(sign as f32 * f32::MAX, 2.0, round);
+                assert_eq!(flags, OF | NX);
+                let infinite = mode == 0
+                    || mode == 4
+                    || (sign > 0.0 && mode == 3)
+                    || (sign < 0.0 && mode == 2);
+                assert_eq!(s.is_infinite(), infinite);
+                let (d, flags) = f64_mul(sign * f64::MAX, 2.0, round);
+                assert_eq!(flags, OF | NX);
+                assert_eq!(d.is_infinite(), infinite);
+            }
+            let mut hart = fp_hart(mode);
+            hart.fregs.set(1, (2.0f64).powi(128).to_bits());
+            run(
+                &mut hart,
+                Instruction::FcvtSD {
+                    rd: 4,
+                    rs1: 1,
+                    rm: mode,
+                },
+            );
+            assert_eq!(hart.csrs.read_raw(CSR_FCSR) & 0x1f, OF | NX);
+        }
+        let round = Round::TowardZero;
+        assert_eq!(f32_add(f32::MAX, f32::from_bits(1), round), (f32::MAX, NX));
+        assert_eq!(f64_add(f64::MAX, f64::from_bits(1), round), (f64::MAX, NX));
+        assert_eq!(
+            f32_fma(2.0f32.powi(127), 2.0, -f32::from_bits(1), round),
+            (f32::MAX, NX)
+        );
+        assert_eq!(
+            f64_fma(2.0f64.powi(1023), 2.0, -f64::from_bits(1), round),
+            (f64::MAX, NX)
+        );
+    }
+
+    #[test]
+    fn square_root_handles_subnormals_and_ieee_samples() {
+        let round = Round::NearestTiesToEven;
+        for bits in [1, 2, 3, 0x7fffff, 0x800000, 0x7f7fffff] {
+            let value = f32::from_bits(bits);
+            assert_eq!(f32_sqrt(value, round).0.to_bits(), value.sqrt().to_bits());
+        }
+        for bits in [
+            1,
+            2,
+            3,
+            0xfffffffffffff,
+            0x10000000000000,
+            0x7fefffffffffffff,
+        ] {
+            let value = f64::from_bits(bits);
+            assert_eq!(f64_sqrt(value, round).0.to_bits(), value.sqrt().to_bits());
+        }
+        let mut seed = 0x123456789abcdef0u64;
+        for _ in 0..256 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let s = f32::from_bits((seed as u32) & 0x7f7fffff);
+            let d = f64::from_bits(seed & 0x7fefffffffffffff);
+            assert_eq!(f32_sqrt(s, round).0.to_bits(), s.sqrt().to_bits());
+            assert_eq!(f64_sqrt(d, round).0.to_bits(), d.sqrt().to_bits());
+        }
+    }
+
+    #[test]
+    fn reserved_rounding_modes_trap_before_modifying_state() {
+        for (rm, frm) in [(5, 0), (6, 0), (7, 5), (7, 6), (7, 7)] {
+            let cases = [
+                Instruction::FaddS {
+                    rd: 4,
+                    rs1: 1,
+                    rs2: 2,
+                    rm,
+                },
+                Instruction::FaddD {
+                    rd: 4,
+                    rs1: 1,
+                    rs2: 2,
+                    rm,
+                },
+                Instruction::FsqrtS { rd: 4, rs1: 1, rm },
+                Instruction::FsqrtD { rd: 4, rs1: 1, rm },
+                Instruction::FcvtWS { rd: 4, rs1: 1, rm },
+                Instruction::FcvtWuD { rd: 4, rs1: 1, rm },
+                Instruction::FcvtSW { rd: 4, rs1: 1, rm },
+                Instruction::FcvtDW { rd: 4, rs1: 1, rm },
+                Instruction::FcvtDWu { rd: 4, rs1: 1, rm },
+                Instruction::FcvtSD { rd: 4, rs1: 1, rm },
+                Instruction::FcvtDS { rd: 4, rs1: 1, rm },
+            ];
+            for inst in cases {
+                let mut hart = fp_hart(frm);
+                hart.fregs.set(4, 0x12345678);
+                hart.regs.set(4, 0x87654321);
+                let mstatus = hart.csrs.read_raw(CSR_MSTATUS);
+                let err = execute(&mut hart, &mut EmptyMemory, inst, 0).unwrap_err();
+                assert_eq!(err.cause, Trap::IllegalInstruction.cause_code());
+                assert_eq!(hart.fregs.get(4), 0x12345678);
+                assert_eq!(hart.regs.get(4), 0x87654321);
+                assert_eq!(hart.csrs.read_raw(CSR_FCSR), u32::from(frm) << 5);
+                assert_eq!(hart.csrs.read_raw(CSR_MSTATUS), mstatus);
+            }
+        }
+    }
 }

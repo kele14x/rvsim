@@ -266,9 +266,12 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    type OutputBuffer = Arc<Mutex<Vec<u8>>>;
+    type RxQueue = Arc<Mutex<VecDeque<u8>>>;
+
     // A Write impl that pushes to a shared Vec so tests can inspect output.
     #[derive(Clone)]
-    struct VecSink(Arc<Mutex<Vec<u8>>>);
+    struct VecSink(OutputBuffer);
     impl Write for VecSink {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(buf);
@@ -279,13 +282,13 @@ mod tests {
         }
     }
 
-    fn uart_with_sink() -> (Uart, Arc<Mutex<Vec<u8>>>) {
+    fn uart_with_sink() -> (Uart, OutputBuffer) {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = VecSink(buf.clone());
         (Uart::with_sink(Box::new(sink)), buf)
     }
 
-    fn uart_with_rx() -> (Uart, Arc<Mutex<Vec<u8>>>, Arc<Mutex<VecDeque<u8>>>) {
+    fn uart_with_rx() -> (Uart, OutputBuffer, RxQueue) {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let rx = Arc::new(Mutex::new(VecDeque::new()));
         let sink = VecSink(buf.clone());

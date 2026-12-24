@@ -8,7 +8,7 @@
 //! page fault, matching what `rv32si-p-dirty` expects and how Linux's page
 //! fault handler is written.
 
-use crate::cpu::{Hart, PRIV_M};
+use crate::cpu::{Hart, PRIV_M, PRIV_S};
 use crate::csr::{
     CSR_MSTATUS, CSR_SATP, MSTATUS_MPP_MASK, MSTATUS_MPP_SHIFT, MSTATUS_MPRV, MSTATUS_MXR,
     MSTATUS_SUM,
@@ -64,6 +64,16 @@ pub fn translate<M: Memory>(
     va: u32,
     access: AccessType,
 ) -> Result<u32, TrapInfo> {
+    translate_sized(hart, mem, va, access, 1)
+}
+
+pub fn translate_sized<M: Memory>(
+    hart: &Hart,
+    mem: &M,
+    va: u32,
+    access: AccessType,
+    len: u32,
+) -> Result<u32, TrapInfo> {
     let mstatus = hart.csrs.read_raw(CSR_MSTATUS);
 
     // Effective privilege: fetches always use current priv; loads/stores in
@@ -81,7 +91,7 @@ pub fn translate<M: Memory>(
 
     // M-mode (effective) or Bare mode: identity translation. PMP still applies.
     if eff_priv == PRIV_M || mode == 0 {
-        pmp::check(hart, va, va, access, eff_priv)?;
+        pmp::check(hart, va, len, va, access, eff_priv)?;
         return Ok(va);
     }
 
@@ -95,6 +105,8 @@ pub fn translate<M: Memory>(
     let level;
     loop {
         let pte_addr = a.wrapping_add(vpn[i as usize].wrapping_mul(4));
+        pmp::check(hart, pte_addr, 4, va, AccessType::Load, PRIV_S)
+            .map_err(|_| TrapInfo::new(access.access_fault(), va))?;
         let p = mem
             .read32(pte_addr)
             .map_err(|_| TrapInfo::new(access.access_fault(), va))?;
@@ -189,7 +201,7 @@ pub fn translate<M: Memory>(
         // 4 KiB page: PA[33:22] = ppn1, PA[21:12] = ppn0
         (ppn1 << 22) | (ppn0 << 12) | offset
     };
-    pmp::check(hart, pa, va, access, eff_priv)?;
+    pmp::check(hart, pa, len, va, access, eff_priv)?;
     Ok(pa)
 }
 
@@ -416,6 +428,289 @@ mod tests {
             translate(&hart, &mem, 0x1234, AccessType::Load).unwrap(),
             0x1000_1234
         );
+    }
+
+    fn setup_two_pages() -> (Hart, VecMem) {
+        let (hart, mut mem) = setup_one_page(PTE_R | PTE_W | PTE_X);
+        let flags = PTE_V | PTE_A | PTE_D | PTE_U | PTE_R | PTE_W | PTE_X;
+        mem.write32(0x200c, pte(5, flags)).unwrap();
+        mem.write32(0x2010, pte(8, flags)).unwrap();
+        (hart, mem)
+    }
+
+    #[test]
+    fn cross_page_loads_use_each_virtual_mapping() {
+        for width in [2, 4, 8] {
+            for first_len in 1..width {
+                let (hart, mut mem) = setup_two_pages();
+                let va = 0x4000 - first_len;
+                let bytes = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+                for offset in 0..width {
+                    let pa = if offset < first_len {
+                        0x6000 - first_len + offset
+                    } else {
+                        0x8000 + offset - first_len
+                    };
+                    mem.write8(pa, bytes[offset as usize]).unwrap();
+                }
+                let result = match width {
+                    2 => u64::from(hart.load16(&mem, va).unwrap()),
+                    4 => u64::from(hart.load32(&mem, va).unwrap()),
+                    8 => hart.load64(&mem, va).unwrap(),
+                    _ => unreachable!(),
+                };
+                let mask = u64::MAX >> ((8 - width) * 8);
+                assert_eq!(result, u64::from_le_bytes(bytes) & mask);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_page_stores_use_each_virtual_mapping() {
+        for width in [2, 4, 8] {
+            for first_len in 1..width {
+                let (mut hart, mut mem) = setup_two_pages();
+                let va = 0x4000 - first_len;
+                let val = 0x8877665544332211u64;
+                mem.write32(0x6000, 0xdeadbeef).unwrap();
+                match width {
+                    2 => hart.store16(&mut mem, va, val as u16).unwrap(),
+                    4 => hart.store32(&mut mem, va, val as u32).unwrap(),
+                    8 => hart.store64(&mut mem, va, val).unwrap(),
+                    _ => unreachable!(),
+                }
+                for offset in 0..width {
+                    let pa = if offset < first_len {
+                        0x6000 - first_len + offset
+                    } else {
+                        0x8000 + offset - first_len
+                    };
+                    assert_eq!(mem.read8(pa).unwrap(), (val >> (offset * 8)) as u8);
+                }
+                assert_eq!(mem.read32(0x6000).unwrap(), 0xdeadbeef);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_page_access_faults_on_unmapped_second_page() {
+        let (mut hart, mut mem) = setup_two_pages();
+        mem.write32(0x2010, 0).unwrap();
+        for width in [2, 4, 8] {
+            let load = match width {
+                2 => hart.load16(&mem, 0x3fff).map(u64::from),
+                4 => hart.load32(&mem, 0x3fff).map(u64::from),
+                8 => hart.load64(&mem, 0x3fff),
+                _ => unreachable!(),
+            }
+            .unwrap_err();
+            assert_eq!(
+                (load.cause, load.tval),
+                (Trap::LoadPageFault.cause_code(), 0x4000)
+            );
+            let store = match width {
+                2 => hart.store16(&mut mem, 0x3fff, 0xffff),
+                4 => hart.store32(&mut mem, 0x3fff, u32::MAX),
+                8 => hart.store64(&mut mem, 0x3fff, u64::MAX),
+                _ => unreachable!(),
+            }
+            .unwrap_err();
+            assert_eq!(
+                (store.cause, store.tval),
+                (Trap::StorePageFault.cause_code(), 0x4000)
+            );
+            assert_eq!(mem.read8(0x5fff).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn cross_page_store_checks_second_page_write_permission() {
+        let (mut hart, mut mem) = setup_two_pages();
+        mem.write32(0x2010, pte(8, PTE_V | PTE_A | PTE_U | PTE_R))
+            .unwrap();
+        assert!(hart.load32(&mem, 0x3fff).is_ok());
+        let err = hart.store32(&mut mem, 0x3fff, u32::MAX).unwrap_err();
+        assert_eq!(
+            (err.cause, err.tval),
+            (Trap::StorePageFault.cause_code(), 0x4000)
+        );
+        assert_eq!(mem.read8(0x5fff).unwrap(), 0);
+    }
+
+    #[test]
+    fn page_walk_pmp_denial_preserves_original_access_and_va() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        for denied_table in [0x1000, 0x200c] {
+            let (mut hart, mem) = setup_two_pages();
+            hart.csrs.write_raw(CSR_PMPADDR0, denied_table >> 2);
+            hart.csrs.write_raw(CSR_PMPADDR0 + 1, 0x7fffffff);
+            hart.csrs.write_raw(CSR_PMPCFG0, 0x1f10);
+            for (access, cause) in [
+                (AccessType::Fetch, Trap::InstructionAccessFault),
+                (AccessType::Load, Trap::LoadAccessFault),
+                (AccessType::Store, Trap::StoreAccessFault),
+            ] {
+                let err = translate(&hart, &mem, 0x3abc, access).unwrap_err();
+                assert_eq!((err.cause, err.tval), (cause.cause_code(), 0x3abc));
+            }
+        }
+    }
+
+    #[test]
+    fn page_walk_requires_read_permission_even_for_fetch_and_store() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        let (mut hart, mem) = setup_two_pages();
+        hart.csrs.write_raw(CSR_PMPADDR0, 0x7fffffff);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x1e);
+        for access in [AccessType::Fetch, AccessType::Store] {
+            assert!(translate(&hart, &mem, 0x3000, access).is_err());
+        }
+    }
+
+    #[test]
+    fn page_walk_reads_do_not_require_write_or_execute_permission() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        let (mut hart, mem) = setup_two_pages();
+        hart.csrs.write_raw(CSR_PMPADDR0, 0x1000);
+        hart.csrs.write_raw(CSR_PMPADDR0 + 1, 0x7fffffff);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x1f09);
+        for access in [AccessType::Fetch, AccessType::Store] {
+            assert!(translate(&hart, &mem, 0x3000, access).is_ok());
+        }
+    }
+
+    #[test]
+    fn mprv_page_walk_uses_supervisor_pmp_checks() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        let (mut hart, mem) = setup_two_pages();
+        hart.priv_mode = PRIV_M;
+        hart.csrs.write_raw(CSR_MSTATUS, MSTATUS_MPRV);
+        hart.csrs.write_raw(CSR_PMPADDR0, 0x15ff);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x1f);
+        let err = hart.load32(&mem, 0x3000).unwrap_err();
+        assert_eq!(
+            (err.cause, err.tval),
+            (Trap::LoadAccessFault.cause_code(), 0x3000)
+        );
+    }
+
+    #[test]
+    fn hart_load_store_and_fetch_check_complete_pmp_width() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        let mut hart = Hart::new(0x3002);
+        hart.priv_mode = PRIV_U;
+        hart.csrs.write_raw(CSR_PMPADDR0, 0x3000 >> 2);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x17);
+        let mut mem = VecMem::new(0x10000);
+        mem.write32(0x3000, 0x00130001).unwrap();
+        assert!(hart.load32(&mem, 0x3000).is_ok());
+        assert!(hart.load32(&mem, 0x3001).is_err());
+        assert!(hart.load64(&mem, 0x3000).is_err());
+        assert!(hart.store32(&mut mem, 0x3001, 0).is_err());
+        assert!(hart.store64(&mut mem, 0x3000, 0).is_err());
+        let err = hart.fetch_inst(&mem).unwrap_err();
+        assert_eq!(err.cause, Trap::InstructionAccessFault.cause_code());
+    }
+
+    #[test]
+    fn atomic_accesses_obey_pmp_without_store_side_effects() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        use crate::decode::Instruction;
+        use crate::execute::execute;
+        let mut hart = Hart::new(0);
+        hart.priv_mode = PRIV_U;
+        hart.csrs.write_raw(CSR_PMPADDR0, 0x3000 >> 2);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x10);
+        hart.regs.set(1, 0x3000);
+        hart.regs.set(2, 0xabcdef01);
+        let mut mem = VecMem::new(0x10000);
+        mem.write32(0x3000, 0x12345678).unwrap();
+        let err = execute(&mut hart, &mut mem, Instruction::LrW { rd: 3, rs1: 1 }, 0).unwrap_err();
+        assert_eq!(err.cause, Trap::LoadAccessFault.cause_code());
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x11);
+        execute(&mut hart, &mut mem, Instruction::LrW { rd: 3, rs1: 1 }, 0).unwrap();
+        assert_eq!(hart.regs.get(3), 0x12345678);
+        let err = execute(
+            &mut hart,
+            &mut mem,
+            Instruction::ScW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, Trap::StoreAccessFault.cause_code());
+        assert_eq!(hart.reservation, None);
+        let err = execute(
+            &mut hart,
+            &mut mem,
+            Instruction::AmoaddW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.cause, Trap::StoreAccessFault.cause_code());
+        assert_eq!(mem.read32(0x3000).unwrap(), 0x12345678);
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x13);
+        execute(
+            &mut hart,
+            &mut mem,
+            Instruction::AmoaddW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(hart.regs.get(3), 0x12345678);
+        assert_eq!(mem.read32(0x3000).unwrap(), 0xbe024579);
+    }
+
+    #[test]
+    fn contiguous_cross_page_access_cannot_combine_pmp_entries() {
+        use crate::csr::{CSR_PMPADDR0, CSR_PMPCFG0};
+        let mut hart = Hart::new(0);
+        hart.priv_mode = PRIV_U;
+        hart.csrs.write_raw(CSR_PMPCFG0, 0x1f1f);
+        hart.csrs.write_raw(CSR_PMPADDR0, 0xdff);
+        hart.csrs.write_raw(CSR_PMPADDR0 + 1, 0x11ff);
+        let mut mem = VecMem::new(0x10000);
+        assert!(hart.load32(&mem, 0x3fff).is_err());
+        assert!(hart.store32(&mut mem, 0x3fff, u32::MAX).is_err());
+        assert_eq!(mem.read32(0x3fff).unwrap(), 0);
+    }
+
+    #[test]
+    fn cross_page_fetch_uses_second_mapping() {
+        let (mut hart, mut mem) = setup_two_pages();
+        hart.pc = 0x3ffe;
+        mem.write16(0x5ffe, 0x0093).unwrap();
+        mem.write16(0x8000, 0x0010).unwrap();
+        assert_eq!(hart.fetch_inst(&mem).unwrap(), (0x00100093, 4));
+        mem.write32(0x2010, 0).unwrap();
+        let err = hart.fetch_inst(&mem).unwrap_err();
+        assert_eq!(
+            (err.cause, err.tval),
+            (Trap::InstructionPageFault.cause_code(), 0x4000)
+        );
+    }
+
+    #[test]
+    fn cross_page_load_wraps_virtual_address_not_physical_address() {
+        let (hart, mut mem) = setup_two_pages();
+        let flags = PTE_V | PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+        mem.write32(0x1ffc, pte(9, PTE_V)).unwrap();
+        mem.write32(0x9ffc, pte(5, flags)).unwrap();
+        mem.write32(0x2000, pte(8, flags)).unwrap();
+        mem.write8(0x5fff, 0x11).unwrap();
+        mem.write32(0x8000, 0x00443322).unwrap();
+        assert_eq!(hart.load32(&mem, u32::MAX).unwrap(), 0x44332211);
     }
 
     #[test]
