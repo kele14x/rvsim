@@ -1,6 +1,10 @@
     .text
     .globl _start
 _start:
+    .option push
+    .option norelax
+    lla gp, __global_pointer$
+    .option pop
     li s3, 1
     lla a0, devtmpfs
     lla a1, devdir

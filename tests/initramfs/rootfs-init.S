@@ -1,6 +1,10 @@
     .text
     .globl _start
 _start:
+    .option push
+    .option norelax
+    lla gp, __global_pointer$
+    .option pop
     li s3, 1
     li a7, 172
     ecall
