@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,6 +152,32 @@ const DEFAULT_KERNEL_ADDR: u32 = 0x8040_0000;
 /// Default cycle limit — enough for a full Linux boot without hanging forever.
 const DEFAULT_MAX_CYCLES: u64 = 1_000_000_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskMode {
+    ReadOnly,
+    Writable,
+    Ephemeral,
+}
+
+struct DiskArgs {
+    path: String,
+    mode: DiskMode,
+}
+
+struct DiskCopy(PathBuf);
+
+impl Drop for DiskCopy {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.0) {
+            eprintln!(
+                "Warning: failed to remove disk copy {}: {}",
+                self.0.display(),
+                error
+            );
+        }
+    }
+}
+
 struct CliArgs {
     elf_path: String,
     dtb_path: Option<String>,
@@ -164,8 +191,7 @@ struct CliArgs {
     linux_smoke: Option<Duration>,
     storage_smoke: Option<Duration>,
     rootfs_smoke: Option<Duration>,
-    disk_path: Option<String>,
-    disk_writable: bool,
+    disk: Option<DiskArgs>,
 }
 
 fn parse_args() -> CliArgs {
@@ -181,8 +207,7 @@ fn parse_args() -> CliArgs {
     let mut linux_smoke = None;
     let mut storage_smoke = None;
     let mut rootfs_smoke = None;
-    let mut disk_path = None;
-    let mut disk_writable = false;
+    let mut disk: Option<DiskArgs> = None;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -291,16 +316,21 @@ fn parse_args() -> CliArgs {
                         }),
                 );
             }
-            "--disk" | "--disk-rw" => {
-                if disk_path.is_some() {
-                    eprintln!("--disk and --disk-rw accept exactly one disk image");
+            "--disk" | "--disk-ro" | "--disk-rw" => {
+                if disk.is_some() {
+                    eprintln!("--disk, --disk-ro and --disk-rw accept exactly one disk image");
                     process::exit(2);
                 }
-                disk_writable = arg == "--disk-rw";
-                disk_path = Some(iter.next().unwrap_or_else(|| {
+                let mode = match arg.as_str() {
+                    "--disk-ro" => DiskMode::ReadOnly,
+                    "--disk-rw" => DiskMode::Writable,
+                    _ => DiskMode::Ephemeral,
+                };
+                let path = iter.next().unwrap_or_else(|| {
                     eprintln!("{arg} requires a raw image path");
                     process::exit(2);
-                }));
+                });
+                disk = Some(DiskArgs { path, mode });
             }
             "-h" | "--help" => {
                 print_usage();
@@ -334,17 +364,20 @@ fn parse_args() -> CliArgs {
         eprintln!("--rootfs-smoke is mutually exclusive with other smoke modes");
         process::exit(2);
     }
-    if disk_writable && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
+    if disk
+        .as_ref()
+        .is_some_and(|disk| disk.mode != DiskMode::ReadOnly)
+        && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
     {
-        eprintln!("--disk-rw cannot be used with read-only smoke tests");
+        eprintln!("--disk and --disk-rw cannot be used with read-only smoke tests; use --disk-ro");
         process::exit(2);
     }
-    if storage_smoke.is_some() && disk_path.is_none() {
-        eprintln!("--storage-smoke requires --disk");
+    if storage_smoke.is_some() && disk.is_none() {
+        eprintln!("--storage-smoke requires --disk-ro");
         process::exit(2);
     }
-    if rootfs_smoke.is_some() && disk_path.is_none() {
-        eprintln!("--rootfs-smoke requires --disk");
+    if rootfs_smoke.is_some() && disk.is_none() {
+        eprintln!("--rootfs-smoke requires --disk-ro");
         process::exit(2);
     }
 
@@ -361,8 +394,7 @@ fn parse_args() -> CliArgs {
         linux_smoke,
         storage_smoke,
         rootfs_smoke,
-        disk_path,
-        disk_writable,
+        disk,
     }
 }
 
@@ -398,9 +430,11 @@ fn print_usage() {
     eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
     eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
-    eprintln!("  --disk <path>         Attach a read-only raw virtio-blk disk image.");
-    eprintln!("  --disk-rw <path>      Attach a writable image; modifies the host file.");
-    eprintln!("                        Use a disposable copy, not your original image.");
+    eprintln!("  --disk <path>         Attach a writable copy of a raw disk image. The");
+    eprintln!("                        copy is made in the temp dir and deleted on exit.");
+    eprintln!("  --disk-ro <path>      Attach a read-only raw virtio-blk disk image.");
+    eprintln!("  --disk-rw <path>      Attach a writable image directly; modifies the host");
+    eprintln!("                        file. Use a disposable copy, not your original image.");
     eprintln!("  --storage-smoke <sec> Pass on UART line RVSIM_STORAGE_OK before timeout.");
     eprintln!("  --rootfs-smoke <sec>  Pass on UART line RVSIM_ROOTFS_OK before timeout.");
 }
@@ -527,26 +561,37 @@ fn run(args: CliArgs) -> i32 {
         None => Box::new(io::stdout()),
     };
     let uart = Uart::new(serial, rx_queue.clone());
-    let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
-    if let Some(path) = &args.disk_path {
-        let disk = if args.disk_writable {
-            VirtioBlk::open_writable(path)
-        } else {
-            VirtioBlk::open(path)
-        };
-        match disk {
-            Ok(disk) => bus.virtio_blk = Some(disk),
-            Err(error) => {
-                let mode = if args.disk_writable {
-                    "writable"
-                } else {
-                    "read-only"
-                };
-                eprintln!("Failed to open {mode} disk {path}: {error}");
-                return 1;
+    // Declared before `bus` so the bus drops (closing the copy) before the
+    // temporary file is removed.
+    let mut disk_copy: Option<DiskCopy> = None;
+    let disk = match &args.disk {
+        Some(disk) => {
+            let opened: io::Result<VirtioBlk> = match disk.mode {
+                DiskMode::ReadOnly => VirtioBlk::open(&disk.path),
+                DiskMode::Writable => VirtioBlk::open_writable(&disk.path),
+                DiskMode::Ephemeral => VirtioBlk::open_ephemeral(&disk.path).map(|(blk, copy)| {
+                    eprintln!("Disk copy: {}", copy.display());
+                    disk_copy = Some(DiskCopy(copy));
+                    blk
+                }),
+            };
+            match opened {
+                Ok(blk) => Some(blk),
+                Err(error) => {
+                    let mode = match disk.mode {
+                        DiskMode::ReadOnly => "read-only",
+                        DiskMode::Writable => "writable",
+                        DiskMode::Ephemeral => "temporary-copy",
+                    };
+                    eprintln!("Failed to open {mode} disk {}: {error}", disk.path);
+                    return 1;
+                }
             }
         }
-    }
+        None => None,
+    };
+    let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
+    bus.virtio_blk = disk;
 
     // For PIE firmware (ET_DYN, e.g. OpenSBI fw_jump.elf), p_paddr is a
     // *relative* offset — the previous stage chooses the load base. Default

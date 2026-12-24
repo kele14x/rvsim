@@ -266,7 +266,7 @@ busybox-rootfs: release-build
 		"$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
 		--dtb "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/rootfs.dtb,$(ROOTFS_DTB))" \
 		--kernel "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/Image,$(ROOTFS_IMAGE))" \
-		--disk "$(BUSYBOX_ROOTFS_DISK)" --max-cycles 18446744073709551615
+		--disk-ro "$(BUSYBOX_ROOTFS_DISK)" --max-cycles 18446744073709551615
 
 disk-persistence-smoke: release-build
 	python3 -I tests/initramfs/disk-persistence.py \
@@ -367,7 +367,7 @@ storage-smoke:
 		"$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
 		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/$(STORAGE_DTB_FILE),$(STORAGE_SMOKE_DTB))" \
 		--kernel "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/Image,$(STORAGE_IMAGE))" \
-		--disk "$(STORAGE_DISK)" $(STORAGE_SMOKE_OPTION) "$(STORAGE_SMOKE_TIMEOUT)" \
+		--disk-ro "$(STORAGE_DISK)" $(STORAGE_SMOKE_OPTION) "$(STORAGE_SMOKE_TIMEOUT)" \
 		</dev/null >"$(STORAGE_SMOKE_LOG)" 2>&1 || result=$$?; \
 	if after=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>>"$(STORAGE_SMOKE_LOG)"); then \
 		if [ "$$before" = "$$after" ]; then \

@@ -412,9 +412,12 @@ A longer or shorter file fails at stage 6. A short timeout fails with `TIMEOUT`
 and retains the partial serial log.
 
 For interactive guests with a virtio-enabled kernel and the storage DTB,
-attach any nonempty, 512-byte-aligned raw image with `--disk /path/to/disk.raw`.
-The simulator opens the backing file read-only, advertises `VIRTIO_BLK_F_RO`,
-and rejects block writes. The device uses modern virtio-MMIO at `0x10001000`,
+attach any nonempty, 512-byte-aligned raw image with
+`--disk-ro /path/to/disk.raw` for read-only access, or `--disk /path/to/disk.raw`
+to run against a writable temporary copy (see
+[Disk attachment modes](#disk-attachment-modes)). Read-only mode opens the
+backing file read-only, advertises `VIRTIO_BLK_F_RO`, and rejects block
+writes. The device uses modern virtio-MMIO at `0x10001000`,
 PLIC source 1, and one split queue; indirect descriptors and event-index
 features are not advertised. The existing `linux-smoke` target, kernel
 fixture, and device tree remain separate and unchanged.
@@ -494,16 +497,33 @@ Override `BUSYBOX_ROOTFS_DIR`, `BUSYBOX_ROOTFS_BINARY`, or
 `BUSYBOX_ROOTFS_DISK` to select separate build outputs; image creation refuses
 to overwrite an existing file. The existing smoke-test targets are unchanged.
 
-### Optional writable disk and reboot persistence
+### Disk attachment modes
 
-`--disk <path>` still opens the image read-only. Explicitly select
-`--disk-rw <path>` to allow writes; this modifies the host file, so use a
-**disposable copy**, never your original image. Neither option creates or
-truncates an image, and they cannot be combined. Writable mode advertises
-virtio-blk flush support instead of the read-only feature; writes stay within
-the image capacity, and negotiated flush requests synchronize the host file.
-QueueNotify still completes DMA synchronously before the CPU continues.
-The existing smoke modes reject `--disk-rw`.
+Three options attach one nonempty, 512-byte-aligned raw virtio-blk disk image.
+They cannot be combined, and none creates or truncates an image:
+
+- `--disk <path>` — writable but ephemeral. The simulator copies the image to
+  a uniquely named file in the system temporary directory, prints
+  `Disk copy: <path>` on stderr, and runs the guest against that copy. The
+  host image is only read. The copy can be inspected while the guest runs; it
+  is deleted when the simulator exits normally or on SIGINT/SIGTERM. A crash
+  or SIGKILL leaves the copy behind for debugging; remove it manually.
+- `--disk-ro <path>` — read-only. Opens the host image directly without
+  copying, advertises `VIRTIO_BLK_F_RO`, and rejects block writes. Smoke tests
+  and the read-only BusyBox shell use this mode.
+- `--disk-rw <path>` — writable and persistent. Writes go directly to the host
+  file, so use a **disposable copy**, never your original image.
+
+Both writable modes (`--disk` and `--disk-rw`) advertise virtio-blk flush
+support instead of the read-only feature; writes stay within the image
+capacity, and negotiated flush requests synchronize the backing file (the
+temporary copy or the host file). QueueNotify still completes DMA
+synchronously before the CPU continues.
+
+The smoke modes reject `--disk` and `--disk-rw`; `--storage-smoke` and
+`--rootfs-smoke` require `--disk-ro`.
+
+### Optional writable disk and reboot persistence
 
 The separate persistence test reuses the GNU BusyBox disk-root artifacts:
 
@@ -517,7 +537,7 @@ make disk-persistence-smoke BUSYBOX_ROOTFS_ARTIFACTS=/path/to/busybox-artifacts 
 The harness makes a private temporary disk copy, boots it writable, verifies
 `BLKROGET=0`, remounts `/` writable, writes known bytes, runs `sync`, and
 remounts `/` read-only. It then starts a **fresh simulator process** on the same
-copy in default read-only mode, checking the exact persisted contents,
+copy with `--disk-ro`, checking the exact persisted contents,
 `BLKROGET=1`, and disappearance of a tmpfs file. This is a cold reboot test,
 not a guest reset-controller implementation. The rootfs DTB remains unchanged.
 

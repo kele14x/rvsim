@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -149,55 +150,126 @@ fn fixed_and_pie_tohost_addresses_report_pass() {
 }
 
 #[test]
-fn writable_disks_require_explicit_exclusive_arguments_and_valid_existing_images() {
+fn disk_modes_require_explicit_exclusive_arguments_and_valid_existing_images() {
     let directory = TestDirectory::new();
     let firmware = directory.write("program.elf", &elf32(0x80000000, false, true, true));
     let bytes = vec![0x5a; 512];
     let disk = directory.write("disk.raw", &bytes);
     let disk_path = disk.to_str().unwrap();
     for arguments in [
+        vec!["--disk"],
+        vec!["--disk-ro"],
         vec!["--disk-rw"],
-        vec!["--disk", disk_path, "--disk-rw", disk_path],
+        vec!["--disk", disk_path, "--disk-ro", disk_path],
+        vec!["--disk-ro", disk_path, "--disk", disk_path],
         vec!["--disk-rw", disk_path, "--disk", disk_path],
         vec!["--disk-rw", disk_path, "--disk-rw", disk_path],
-        vec!["--disk", disk_path, "--disk", disk_path],
+        vec!["--disk-ro", disk_path, "--disk-ro", disk_path],
         vec!["--disk-rw", disk_path, "--linux-smoke", "1"],
+        vec!["--disk", disk_path, "--linux-smoke", "1"],
+        vec!["--disk", disk_path, "--storage-smoke", "1"],
         vec!["--disk-rw", disk_path, "--storage-smoke", "1"],
-        vec!["--disk-rw", disk_path, "--rootfs-smoke", "1"],
+        vec!["--disk", disk_path, "--rootfs-smoke", "1"],
     ] {
         let output = simulator(&firmware).args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
         assert_eq!(fs::read(&disk).unwrap(), bytes);
     }
-    for option in ["--disk", "--disk-rw"] {
-        assert_pass(
-            simulator(&firmware)
-                .arg(option)
-                .arg(&disk)
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(fs::read(&disk).unwrap(), bytes);
-    }
-    let missing = directory.0.join("missing.raw");
-    let output = simulator(&firmware)
-        .arg("--disk-rw")
-        .arg(&missing)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to open writable disk"));
-    assert!(!missing.exists());
-    for length in [0, 511, 513] {
-        let invalid = directory.write("invalid.raw", &vec![0xa5; length]);
+    for option in ["--disk", "--disk-ro", "--disk-rw"] {
         let output = simulator(&firmware)
-            .arg("--disk-rw")
-            .arg(&invalid)
+            .arg(option)
+            .arg(&disk)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(fs::read(&invalid).unwrap(), vec![0xa5; length]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{option}: {stderr}");
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        if option == "--disk" {
+            let copy = stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("Disk copy: "))
+                .unwrap_or_else(|| panic!("{option}: missing disk copy path: {stderr}"));
+            let copy = PathBuf::from(copy);
+            assert_ne!(copy, disk);
+            assert!(
+                !copy.exists(),
+                "disk copy should be removed on exit: {}",
+                copy.display()
+            );
+        } else {
+            assert!(!stderr.contains("Disk copy:"));
+        }
     }
+    for (option, mode) in [
+        ("--disk-ro", "read-only"),
+        ("--disk-rw", "writable"),
+        ("--disk", "temporary-copy"),
+    ] {
+        let missing = directory.0.join(format!("missing-{mode}.raw"));
+        let output = simulator(&firmware)
+            .arg(option)
+            .arg(&missing)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{option}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("Failed to open {mode} disk")),
+            "{option}: {stderr}"
+        );
+        assert!(!missing.exists());
+        for length in [0, 511, 513] {
+            let invalid =
+                directory.write(&format!("invalid-{mode}-{length}.raw"), &vec![0xa5; length]);
+            let output = simulator(&firmware)
+                .arg(option)
+                .arg(&invalid)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{option} {length}");
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Failed to open {mode} disk")));
+            assert_eq!(fs::read(&invalid).unwrap(), vec![0xa5; length]);
+        }
+    }
+}
+
+#[test]
+fn killed_simulator_keeps_the_temporary_disk_copy_for_debugging() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, false, false));
+    let disk = directory.write("disk.raw", &[0x5a; 512]);
+    let mut child = simulator(&firmware)
+        .args(["--max-cycles", "18446744073709551615", "--disk"])
+        .arg(&disk)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut copy = None;
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if let Some(path) = line.trim().strip_prefix("Disk copy: ") {
+            copy = Some(PathBuf::from(path));
+            break;
+        }
+        line.clear();
+    }
+    let Some(copy) = copy else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("simulator did not report a disk copy");
+    };
+    assert!(copy.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let kept = copy.exists();
+    if kept {
+        fs::remove_file(&copy).unwrap();
+    }
+    assert!(kept, "killing the simulator should keep the disk copy");
+    assert_eq!(fs::read(&disk).unwrap(), [0x5a; 512]);
 }
 
 #[test]
@@ -348,7 +420,7 @@ fn storage_smoke_requires_its_own_complete_marker_and_preserves_disk() {
         firmware[0x124..0x124 + line.len()].copy_from_slice(line);
         let path = directory.write("console.elf", &firmware);
         let output = simulator(&path)
-            .args(["--storage-smoke", "5", "--max-cycles", "160", "--disk"])
+            .args(["--storage-smoke", "5", "--max-cycles", "160", "--disk-ro"])
             .arg(&disk)
             .output()
             .unwrap();
@@ -390,7 +462,7 @@ fn storage_smoke_rejects_invalid_arguments_images_and_times_out() {
             directory.write(name, if name == "empty.raw" { &[] } else { &[1] })
         };
         let output = simulator(&firmware)
-            .arg("--disk")
+            .arg("--disk-ro")
             .arg(disk)
             .output()
             .unwrap();
@@ -404,7 +476,7 @@ fn storage_smoke_rejects_invalid_arguments_images_and_times_out() {
             "1",
             "--max-cycles",
             "1000000000",
-            "--disk",
+            "--disk-ro",
         ])
         .arg(&disk)
         .output()
@@ -444,7 +516,7 @@ fn rootfs_smoke_requires_its_own_complete_marker() {
         firmware[0x124..0x124 + line.len()].copy_from_slice(line);
         let path = directory.write("console.elf", &firmware);
         let output = simulator(&path)
-            .args(["--rootfs-smoke", "5", "--max-cycles", "192", "--disk"])
+            .args(["--rootfs-smoke", "5", "--max-cycles", "192", "--disk-ro"])
             .arg(&disk)
             .output()
             .unwrap();
@@ -495,7 +567,7 @@ fn rootfs_smoke_rejects_invalid_arguments_and_ignores_tohost() {
             "1",
             "--max-cycles",
             "1000000000",
-            "--disk",
+            "--disk-ro",
         ])
         .arg(&disk)
         .output()
@@ -746,6 +818,7 @@ fn busybox_make_target_selects_interactive_disk_root_without_smoke_options() {
     assert!(!args.contains("--storage-smoke"));
     assert!(!args.contains("--linux-smoke"));
     assert!(args.contains("\n--max-cycles\n18446744073709551615\n"));
+    assert!(args.contains("\n--disk-ro\n"));
     assert!(args.contains(&disk.display().to_string()));
     for name in ["fw_jump.elf", "rootfs.dtb", "Image"] {
         assert!(args.contains(&directory.0.join(name).display().to_string()));
@@ -766,7 +839,7 @@ import signal
 import sys
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 args = sys.argv[1:]
-mode = '--disk-rw' if '--disk-rw' in args else '--disk'
+mode = '--disk-rw' if '--disk-rw' in args else '--disk-ro'
 disk = Path(args[args.index(mode) + 1])
 assert disk != Path(os.environ['TEST_BASE'])
 assert disk.parent.stat().st_mode & 0o777 == 0o700

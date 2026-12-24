@@ -1,7 +1,9 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvsim_core::mem::Memory;
 use rvsim_core::trap::Trap;
@@ -58,21 +60,54 @@ impl VirtioBlk {
         Self::open_with_mode(path, false)
     }
 
+    /// Opens a writable private copy of `path` in the system temporary
+    /// directory. The source image is only read. The returned path names the
+    /// copy so the caller can remove it on exit or inspect it after a crash.
+    pub fn open_ephemeral(path: impl AsRef<Path>) -> io::Result<(Self, PathBuf)> {
+        let mut source = OpenOptions::new().read(true).open(path)?;
+        Self::capacity_of(source.metadata()?)?;
+        let (copy_path, mut copy) = create_temporary_image()?;
+        if let Err(error) = io::copy(&mut source, &mut copy) {
+            drop(copy);
+            let _ = std::fs::remove_file(&copy_path);
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot copy disk image to {}: {}",
+                    copy_path.display(),
+                    error
+                ),
+            ));
+        }
+        let capacity = Self::capacity_of(copy.metadata()?)?;
+        let disk = Self {
+            image: copy,
+            capacity,
+            read_only: false,
+            transport: Transport::default(),
+        };
+        Ok((disk, copy_path))
+    }
+
     fn open_with_mode(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
         let image = OpenOptions::new().read(true).write(!read_only).open(path)?;
-        let metadata = image.metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() % 512 != 0 {
+        let capacity = Self::capacity_of(image.metadata()?)?;
+        Ok(Self {
+            image,
+            capacity,
+            read_only,
+            transport: Transport::default(),
+        })
+    }
+
+    fn capacity_of(metadata: Metadata) -> io::Result<u64> {
+        if !metadata.is_file() || metadata.len() == 0 || !metadata.len().is_multiple_of(512) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "raw disk image must be a nonempty regular file with a size divisible by 512",
             ));
         }
-        Ok(Self {
-            image,
-            capacity: metadata.len() / 512,
-            read_only,
-            transport: Transport::default(),
-        })
+        Ok(metadata.len() / 512)
     }
 
     fn features(&self) -> u64 {
@@ -362,6 +397,38 @@ impl VirtioBlk {
         }
         Ok(())
     }
+}
+
+fn create_temporary_image() -> io::Result<(PathBuf, File)> {
+    static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir();
+    for _ in 0..32 {
+        let sequence = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = directory.join(format!(
+            "rvsim-disk-{}-{}-{}.raw",
+            std::process::id(),
+            nanos,
+            sequence
+        ));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary disk image",
+    ))
 }
 
 #[cfg(test)]
@@ -782,6 +849,75 @@ mod tests {
                 VirtioBlk::open(&image.0).err().unwrap().kind(),
                 io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    #[test]
+    fn ephemeral_copy_isolates_writes_and_leaves_source_untouched() {
+        let bytes: Vec<u8> = (0..8192)
+            .map(|i| ((i * 37 + 11) ^ (i >> 9)) as u8)
+            .collect();
+        let source = Image::new(&bytes);
+        let (mut device, copy) = VirtioBlk::open_ephemeral(&source.0).unwrap();
+        assert_ne!(copy, source.0);
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        assert_eq!(device.read32(0x010), Ok(FLUSH as u32));
+        let mut ram = FlatMemory::new(0x2000, BASE);
+        for (off, value) in [
+            (0x070, 3),
+            (0x024, 0),
+            (0x020, FLUSH as u32),
+            (0x024, 1),
+            (0x020, 1),
+            (0x070, 11),
+            (0x030, 0),
+            (0x038, 8),
+            (0x080, BASE),
+            (0x090, AVAIL),
+            (0x0a0, USED),
+            (0x044, 1),
+            (0x070, 15),
+        ] {
+            device.write32(off, value, &mut ram).unwrap();
+        }
+        descriptor(&mut ram, 0, u64::from(HEADER), 16, 1, 1);
+        descriptor(&mut ram, 1, u64::from(DATA), 512, 1, 2);
+        descriptor(&mut ram, 2, u64::from(STATUS), 1, 2, 0);
+        let payload = [0xa5; 512];
+        ram.load(DATA, &payload).unwrap();
+        ram.write32(HEADER, 1).unwrap();
+        ram.write32(HEADER + 8, 7).unwrap();
+        ram.write8(STATUS, 0xff).unwrap();
+        ram.write16(AVAIL + 2, 1).unwrap();
+        notify(&mut device, &mut ram);
+        assert_eq!(ram.read8(STATUS), Ok(0));
+        let mut expected = bytes.clone();
+        expected[7 * 512..8 * 512].copy_from_slice(&payload);
+        assert_eq!(std::fs::read(&copy).unwrap(), expected);
+        assert_eq!(std::fs::read(&source.0).unwrap(), bytes);
+        drop(device);
+        std::fs::remove_file(&copy).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn ephemeral_open_rejects_missing_and_invalid_images() {
+        let missing = std::env::temp_dir().join(format!(
+            "rvsim-ephemeral-missing-{}.raw",
+            std::process::id()
+        ));
+        assert_eq!(
+            VirtioBlk::open_ephemeral(&missing).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        for size in [0, 511, 513] {
+            let bytes = vec![0x5a; size];
+            let image = Image::new(&bytes);
+            assert_eq!(
+                VirtioBlk::open_ephemeral(&image.0).err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(std::fs::read(&image.0).unwrap(), bytes);
         }
     }
 }

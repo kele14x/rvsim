@@ -47,7 +47,7 @@ class SerialGuest:
             self.child = subprocess.Popen(
                 [str(self.args.simulator), str(self.args.firmware),
                  "--kernel", str(self.args.kernel), "--dtb", str(self.args.dtb),
-                 "--disk-rw" if self.writable else "--disk", str(self.disk),
+                 "--disk-rw" if self.writable else "--disk-ro", str(self.disk),
                  "--max-cycles", str(2**64 - 1)],
                 stdin=self.slave, stdout=self.slave, stderr=self.slave,
                 start_new_session=True, env=environment,
