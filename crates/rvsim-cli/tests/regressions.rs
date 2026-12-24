@@ -363,6 +363,227 @@ fn storage_smoke_rejects_invalid_arguments_images_and_times_out() {
 }
 
 #[test]
+fn rootfs_smoke_requires_its_own_complete_marker() {
+    let directory = TestDirectory::new();
+    let disk = directory.write("rootfs.raw", &[0x5a; 512]);
+    for (line, pass, failed) in [
+        (b"RVSIM_ROOTFS_OK\n".as_slice(), true, false),
+        (b"RVSIM_ROOTFS_OK\r\n".as_slice(), true, false),
+        (b"RVSIM_ROOTFS_OK extra\n".as_slice(), false, false),
+        (b"RVSIM_ROOTFS_OK".as_slice(), false, false),
+        (b"prefix RVSIM_ROOTFS_OK\n".as_slice(), false, false),
+        (b"RVSIM_STORAGE_OK\n".as_slice(), false, false),
+        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), false, false),
+        (b"RVSIM_ROOTFS_FAIL stage=3\n".as_slice(), false, true),
+        (b"RVSIM_ROOTFS_FAIL\r\n".as_slice(), false, true),
+        (b"RVSIM_ROOTFS_FAILX\n".as_slice(), false, false),
+        (b"RVSIM_STORAGE_FAIL stage=3\n".as_slice(), false, false),
+    ] {
+        let mut firmware = elf32(0x80000000, false, false, false);
+        for (index, instruction) in [
+            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
+            0xff1ff06f, 0x0000006f,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put32(&mut firmware, 0x100 + index * 4, instruction);
+        }
+        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
+        let path = directory.write("console.elf", &firmware);
+        let output = simulator(&path)
+            .args(["--rootfs-smoke", "5", "--max-cycles", "192", "--disk"])
+            .arg(&disk)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, line);
+        assert_eq!(output.status.success(), pass, "{stderr}");
+        assert!(
+            stderr.contains(if pass {
+                "PASS: Linux disk-root /sbin/init reached after "
+            } else if failed {
+                "FAIL: Linux disk-root /sbin/init failed after "
+            } else {
+                "TIMEOUT: exceeded 192 cycles"
+            }),
+            "{stderr}"
+        );
+        assert_eq!(fs::read(&disk).unwrap(), [0x5a; 512]);
+    }
+}
+
+#[test]
+fn rootfs_smoke_rejects_invalid_arguments_and_ignores_tohost() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, true, true));
+    for args in [
+        vec!["--rootfs-smoke"],
+        vec!["--rootfs-smoke", "0"],
+        vec!["--rootfs-smoke", "-1"],
+        vec!["--rootfs-smoke", "invalid"],
+        vec!["--rootfs-smoke", "1"],
+        vec!["--rootfs-smoke", "1", "--linux-smoke", "1"],
+        vec!["--rootfs-smoke", "1", "--storage-smoke", "1"],
+    ] {
+        assert_eq!(
+            simulator(&firmware)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    let disk = directory.write("rootfs.raw", &[0; 512]);
+    let output = simulator(&firmware)
+        .args([
+            "--rootfs-smoke",
+            "1",
+            "--max-cycles",
+            "1000000000",
+            "--disk",
+        ])
+        .arg(&disk)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("TIMEOUT: Linux disk-root /sbin/init marker not reached within 1 s"));
+    assert_eq!(fs::read(&disk).unwrap(), [0; 512]);
+}
+
+#[test]
+fn rootfs_make_target_selects_separate_artifacts_and_checks_integrity() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = directory.write("fake-cargo", b"#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$TEST_ARGS\"\nprintf '%s\\n' \"$TEST_RESULT\"\nif [ \"$TEST_MUTATE\" = 1 ]; then printf x >>\"$TEST_DISK\"; fi\nexit \"$TEST_STATUS\"\n");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let disk = directory.write("rootfs.raw", &[0; 512]);
+    let log = directory.0.join("rootfs.log");
+    let args_file = directory.0.join("args.txt");
+    for (result, status, mutate, pass) in [
+        (
+            "PASS: Linux disk-root /sbin/init reached after 42 steps in 1.000 s",
+            "0",
+            "0",
+            true,
+        ),
+        (
+            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
+            "0",
+            "0",
+            false,
+        ),
+        ("RVSIM_ROOTFS_FAIL stage=6", "1", "0", false),
+        (
+            "PASS: Linux disk-root /sbin/init reached after 42 steps in 1.000 s",
+            "0",
+            "1",
+            false,
+        ),
+    ] {
+        let output = Command::new("make")
+            .current_dir(&root)
+            .arg("rootfs-smoke")
+            .arg(format!("CARGO={}", cargo.display()))
+            .arg(format!("ROOTFS_SMOKE_ARTIFACTS={}", directory.0.display()))
+            .arg(format!("ROOTFS_DISK={}", disk.display()))
+            .arg(format!("ROOTFS_SMOKE_LOG={}", log.display()))
+            .env("TEST_RESULT", result)
+            .env("TEST_STATUS", status)
+            .env("TEST_MUTATE", mutate)
+            .env("TEST_DISK", &disk)
+            .env("TEST_ARGS", &args_file)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), pass, "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("overriding commands"));
+        let args = fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains("\n--rootfs-smoke\n120\n"));
+        assert!(!args.contains("--storage-smoke"));
+        for name in ["fw_jump.elf", "rootfs.dtb", "Image"] {
+            assert!(args.contains(&directory.0.join(name).display().to_string()));
+        }
+        let saved = fs::read_to_string(&log).unwrap();
+        assert!(saved.starts_with(result));
+        assert!(saved.contains(if mutate == "1" {
+            "FAIL: backing image SHA-256 changed"
+        } else {
+            "PASS: backing image SHA-256 unchanged: "
+        }));
+    }
+}
+
+#[test]
+fn rootfs_disk_builder_populates_init_without_overwriting_images() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let init = directory.write("init", b"test init executable");
+    let tools = directory.write(
+        "fake-e2fsprogs",
+        br#"#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+with open(os.environ['TEST_TOOL_LOG'], 'a') as log:
+    log.write('\n'.join(sys.argv[1:]) + '\n')
+if '-d' in sys.argv:
+    root = Path(sys.argv[sys.argv.index('-d') + 1])
+    assert (root / 'sbin/init').read_bytes() == Path(os.environ['TEST_INIT']).read_bytes()
+    assert (root / 'sbin/init').stat().st_mode & 0o777 == 0o755
+    assert (root / 'hello.txt').read_bytes() == b'Hello from /dev/vda!\n'
+    for name in ['dev', 'proc', 'sys', 'sbin']:
+        assert (root / name).is_dir()
+        assert (root / name).stat().st_mode & 0o777 == 0o755
+        assert (root / name).stat().st_mtime == 1700000000
+"#,
+    );
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o700)).unwrap();
+    let disk = directory.0.join("rootfs.raw");
+    let tool_log = directory.0.join("tools.log");
+    let generate = || {
+        Command::new("make")
+            .current_dir(&root)
+            .arg("rootfs-disk")
+            .arg(format!("ROOTFS_INIT={}", init.display()))
+            .arg(format!("ROOTFS_DISK={}", disk.display()))
+            .arg(format!("MKE2FS={}", tools.display()))
+            .arg(format!("DEBUGFS={}", tools.display()))
+            .env("TEST_INIT", &init)
+            .env("TEST_TOOL_LOG", &tool_log)
+            .output()
+            .unwrap()
+    };
+    let output = generate();
+    assert!(output.status.success(), "{output:?}");
+    let bytes = fs::read(&disk).unwrap();
+    assert_eq!(bytes.len(), 16 * 1024 * 1024);
+    let calls = fs::read_to_string(&tool_log).unwrap();
+    assert!(calls.contains("set_inode_field /sbin/init uid 0"));
+    assert!(calls.contains("set_inode_field /dev crtime 1700000000"));
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(&tool_log).unwrap(), calls);
+    let missing_disk = directory.0.join("missing-init.raw");
+    let output = Command::new("python3")
+        .current_dir(&root)
+        .args(["-I", "tests/initramfs/storage-disk.py", "create"])
+        .arg(&missing_disk)
+        .arg("--init")
+        .arg(directory.0.join("missing-init"))
+        .arg("--mke2fs")
+        .arg(&tools)
+        .arg("--debugfs")
+        .arg(&tools)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!missing_disk.exists());
+}
+
+#[test]
 fn storage_make_target_saves_logs_and_fixture_does_not_overwrite_images() {
     let directory = TestDirectory::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

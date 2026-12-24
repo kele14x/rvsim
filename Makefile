@@ -52,6 +52,18 @@ DEBUGFS              ?= debugfs
 STORAGE_SMOKE_ARTIFACTS ?=
 STORAGE_SMOKE_TIMEOUT ?= 120
 STORAGE_SMOKE_LOG     ?= target/storage-smoke.log
+STORAGE_SMOKE_OPTION  ?= --storage-smoke
+STORAGE_SMOKE_LABEL   ?= Linux /dev/vda verification
+STORAGE_DTB_FILE      ?= storage.dtb
+STORAGE_SMOKE_DTB     ?= $(STORAGE_DTB)
+ROOTFS_BIN_DIR        ?= tests/linux-bin/rootfs
+ROOTFS_IMAGE          := $(ROOTFS_BIN_DIR)/Image
+ROOTFS_INIT           := $(ROOTFS_BIN_DIR)/init
+ROOTFS_DTB            := $(DEVICE_TREE_BIN_DIR)/rootfs.dtb
+ROOTFS_DISK           ?= $(ROOTFS_BIN_DIR)/rootfs.raw
+ROOTFS_SMOKE_ARTIFACTS ?=
+ROOTFS_SMOKE_TIMEOUT  ?= 120
+ROOTFS_SMOKE_LOG      ?= target/rootfs-smoke.log
 
 # =============================================================================
 # Targets
@@ -59,7 +71,8 @@ STORAGE_SMOKE_LOG     ?= target/storage-smoke.log
 
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
-        linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke clean
+        linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
+        linux-rootfs-build rootfs-disk rootfs-smoke clean
 
 help:
 	@echo "Targets:"
@@ -83,6 +96,9 @@ help:
 	@echo "  linux-storage-build Build a separate Linux kernel for read-only storage verification"
 	@echo "  storage-disk       Generate the ext4 disk fixture containing hello.txt"
 	@echo "  storage-smoke      Verify read-only ext4 mount, file contents, and image integrity"
+	@echo "  linux-rootfs-build Build a separate Linux kernel without an embedded /init"
+	@echo "  rootfs-disk        Generate an ext4 root filesystem with /sbin/init"
+	@echo "  rootfs-smoke       Verify Linux boots directly from read-only /dev/vda"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -262,6 +278,48 @@ linux-build:
 	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 Image
 	cp "$(LINUX_BUILD_DIR)/arch/riscv/boot/Image" "$(LINUX_IMAGE)"
 
+linux-rootfs-build:
+	@test "$$(uname -s)" = Linux || \
+		{ printf '%s\n' 'linux-rootfs-build needs a Linux host and a case-sensitive filesystem; use a Linux container or VM.' >&2; exit 1; }
+	@if [ ! -f "$(LINUX_DIR)/Makefile" ]; then \
+		git submodule update --init --depth 1 -- $(LINUX_DIR); \
+	fi
+	@actual=$$(git -C $(LINUX_DIR) rev-parse HEAD) && expected=$$(git rev-parse :$(LINUX_DIR)) && \
+		test "$$actual" = "$$expected" || \
+		{ printf '%s\n' 'Linux must be at the pinned revision (git submodule update -- tests/linux).' >&2; exit 1; }
+	@mkdir -p "$(abspath $(ROOTFS_BIN_DIR)/build)"
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 rv32_defconfig
+	$(LINUX_DIR)/scripts/config --file "$(abspath $(ROOTFS_BIN_DIR)/build)/.config" \
+		--disable SMP --disable MODULES --disable NET --disable DRM --disable USB \
+		--disable SOUND --disable BPF_SYSCALL --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+		--disable BLK_DEV_INITRD --set-str INITRAMFS_SOURCE "" --enable BINFMT_ELF \
+		--enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable SERIAL_OF_PLATFORM \
+		--enable BLOCK --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_BLK \
+		--enable EXT4_FS --enable DEVTMPFS --enable DEVTMPFS_MOUNT
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 olddefconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 Image
+	cp "$(abspath $(ROOTFS_BIN_DIR)/build)/arch/riscv/boot/Image" "$(ROOTFS_IMAGE)"
+	$(MAKE) "$(ROOTFS_DTB)" "$(ROOTFS_INIT)"
+
+$(ROOTFS_DTB): $(DEVICE_TREE_DIR)/rootfs.dts $(DEVICE_TREE_DIR)/storage.dts $(DEVICE_TREE_DIR)/rvsim.dts
+	@mkdir -p "$(DEVICE_TREE_BIN_DIR)"
+	dtc -I dts -O dtb -o "$@" "$<"
+
+$(ROOTFS_INIT): tests/initramfs/rootfs-init.S
+	@mkdir -p "$(ROOTFS_BIN_DIR)"
+	clang --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -fuse-ld=lld -nostdlib -static -o "$@" "$<"
+
+rootfs-disk: $(ROOTFS_INIT)
+	@mkdir -p "$$(dirname "$(ROOTFS_DISK)")"
+	@test ! -e "$(ROOTFS_DISK)" || { printf '%s\n' 'Refusing to overwrite an existing disk image.' >&2; exit 1; }
+	python3 -I tests/initramfs/storage-disk.py create "$(ROOTFS_DISK)" --init "$(ROOTFS_INIT)" --mke2fs "$(MKE2FS)" --debugfs "$(DEBUGFS)"
+
+rootfs-smoke:
+	$(MAKE) storage-smoke STORAGE_IMAGE="$(ROOTFS_IMAGE)" STORAGE_SMOKE_DTB="$(ROOTFS_DTB)" \
+		STORAGE_DISK="$(ROOTFS_DISK)" STORAGE_SMOKE_ARTIFACTS="$(ROOTFS_SMOKE_ARTIFACTS)" \
+		STORAGE_SMOKE_TIMEOUT="$(ROOTFS_SMOKE_TIMEOUT)" STORAGE_SMOKE_LOG="$(ROOTFS_SMOKE_LOG)" \
+		STORAGE_SMOKE_OPTION=--rootfs-smoke STORAGE_SMOKE_LABEL='Linux disk-root /sbin/init' STORAGE_DTB_FILE=rootfs.dtb
+
 linux-storage-build:
 	$(MAKE) linux-build LINUX_BIN_DIR="$(STORAGE_BIN_DIR)" \
 		LINUX_SMOKE_INIT=tests/initramfs/storage-init.S \
@@ -285,9 +343,9 @@ storage-smoke:
 		cat "$(STORAGE_SMOKE_LOG)"; printf 'Serial log: %s\n' "$(STORAGE_SMOKE_LOG)"; exit 1; }; \
 	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
 		"$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
-		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/storage.dtb,$(STORAGE_DTB))" \
+		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/$(STORAGE_DTB_FILE),$(STORAGE_SMOKE_DTB))" \
 		--kernel "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/Image,$(STORAGE_IMAGE))" \
-		--disk "$(STORAGE_DISK)" --storage-smoke "$(STORAGE_SMOKE_TIMEOUT)" \
+		--disk "$(STORAGE_DISK)" $(STORAGE_SMOKE_OPTION) "$(STORAGE_SMOKE_TIMEOUT)" \
 		</dev/null >"$(STORAGE_SMOKE_LOG)" 2>&1 || result=$$?; \
 	if after=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>>"$(STORAGE_SMOKE_LOG)"); then \
 		if [ "$$before" = "$$after" ]; then \
@@ -299,7 +357,7 @@ storage-smoke:
 		printf 'FAIL: backing image SHA-256 unavailable\n' >>"$(STORAGE_SMOKE_LOG)"; result=1; \
 	fi; \
 	if [ "$$result" -eq 0 ]; then \
-		grep '^PASS: Linux /dev/vda verification reached ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
+		grep '^PASS: $(STORAGE_SMOKE_LABEL) reached ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
 	fi; \
 	if [ "$$result" -eq 0 ]; then \
 		grep '^PASS: backing image SHA-256 unchanged: ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \

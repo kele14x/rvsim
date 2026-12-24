@@ -25,7 +25,7 @@ struct SmokeConsole {
     stdout: io::Stdout,
     reached: Arc<AtomicBool>,
     marker: &'static [u8],
-    failed: Option<Arc<AtomicBool>>,
+    failed: Option<(&'static [u8], Arc<AtomicBool>)>,
     line: Vec<u8>,
 }
 
@@ -37,14 +37,10 @@ impl Write for SmokeConsole {
                 if self.line.strip_suffix(b"\r").unwrap_or(&self.line) == self.marker {
                     self.reached.store(true, Ordering::Relaxed);
                 }
-                if let Some(failed) = &self.failed {
-                    if self
-                        .line
-                        .strip_prefix(b"RVSIM_STORAGE_FAIL")
-                        .is_some_and(|suffix| {
-                            suffix.is_empty() || suffix.starts_with(b" ") || suffix == b"\r"
-                        })
-                    {
+                if let Some((prefix, failed)) = &self.failed {
+                    if self.line.strip_prefix(*prefix).is_some_and(|suffix| {
+                        suffix.is_empty() || suffix.starts_with(b" ") || suffix == b"\r"
+                    }) {
                         failed.store(true, Ordering::Relaxed);
                     }
                 }
@@ -167,6 +163,7 @@ struct CliArgs {
     max_cycles: Option<u64>,
     linux_smoke: Option<Duration>,
     storage_smoke: Option<Duration>,
+    rootfs_smoke: Option<Duration>,
     disk_path: Option<String>,
 }
 
@@ -182,6 +179,7 @@ fn parse_args() -> CliArgs {
     let mut tohost_elf: Option<String> = None;
     let mut linux_smoke = None;
     let mut storage_smoke = None;
+    let mut rootfs_smoke = None;
     let mut disk_path = None;
 
     let mut iter = env::args().skip(1);
@@ -279,6 +277,18 @@ fn parse_args() -> CliArgs {
                         }),
                 );
             }
+            "--rootfs-smoke" => {
+                rootfs_smoke = Some(
+                    iter.next()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .filter(|&seconds| seconds > 0)
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| {
+                            eprintln!("--rootfs-smoke requires a positive timeout in seconds");
+                            process::exit(2);
+                        }),
+                );
+            }
             "--disk" => {
                 disk_path = Some(iter.next().unwrap_or_else(|| {
                     eprintln!("--disk requires a raw image path");
@@ -313,8 +323,16 @@ fn parse_args() -> CliArgs {
         eprintln!("--linux-smoke and --storage-smoke are mutually exclusive");
         process::exit(2);
     }
+    if rootfs_smoke.is_some() && (linux_smoke.is_some() || storage_smoke.is_some()) {
+        eprintln!("--rootfs-smoke is mutually exclusive with other smoke modes");
+        process::exit(2);
+    }
     if storage_smoke.is_some() && disk_path.is_none() {
         eprintln!("--storage-smoke requires --disk");
+        process::exit(2);
+    }
+    if rootfs_smoke.is_some() && disk_path.is_none() {
+        eprintln!("--rootfs-smoke requires --disk");
         process::exit(2);
     }
 
@@ -330,6 +348,7 @@ fn parse_args() -> CliArgs {
         max_cycles,
         linux_smoke,
         storage_smoke,
+        rootfs_smoke,
         disk_path,
     }
 }
@@ -368,6 +387,7 @@ fn print_usage() {
     eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
     eprintln!("  --disk <path>         Attach a read-only raw virtio-blk disk image.");
     eprintln!("  --storage-smoke <sec> Pass on UART line RVSIM_STORAGE_OK before timeout.");
+    eprintln!("  --rootfs-smoke <sec>  Pass on UART line RVSIM_ROOTFS_OK before timeout.");
 }
 
 fn load_segments(
@@ -448,9 +468,12 @@ fn run(args: CliArgs) -> i32 {
     let smoke = args
         .linux_smoke
         .or(args.storage_smoke)
+        .or(args.rootfs_smoke)
         .map(|timeout| (Instant::now(), timeout, Arc::new(AtomicBool::new(false))));
-    let storage_failed = Arc::new(AtomicBool::new(false));
-    let smoke_label = if args.storage_smoke.is_some() {
+    let smoke_failed = Arc::new(AtomicBool::new(false));
+    let smoke_label = if args.rootfs_smoke.is_some() {
+        "Linux disk-root /sbin/init"
+    } else if args.storage_smoke.is_some() {
         "Linux /dev/vda verification"
     } else {
         "Linux /init"
@@ -471,12 +494,19 @@ fn run(args: CliArgs) -> i32 {
         Some((_, _, reached)) => Box::new(SmokeConsole {
             stdout: io::stdout(),
             reached: reached.clone(),
-            marker: if args.storage_smoke.is_some() {
+            marker: if args.rootfs_smoke.is_some() {
+                b"RVSIM_ROOTFS_OK"
+            } else if args.storage_smoke.is_some() {
                 b"RVSIM_STORAGE_OK"
             } else {
                 LINUX_BOOT_MARKER
             },
-            failed: args.storage_smoke.map(|_| storage_failed.clone()),
+            failed: if args.rootfs_smoke.is_some() {
+                Some((b"RVSIM_ROOTFS_FAIL", smoke_failed.clone()))
+            } else {
+                args.storage_smoke
+                    .map(|_| (b"RVSIM_STORAGE_FAIL".as_slice(), smoke_failed.clone()))
+            },
             line: Vec::new(),
         }),
         None => Box::new(io::stdout()),
@@ -672,7 +702,7 @@ fn run(args: CliArgs) -> i32 {
         cycle_count += 1;
         if let Some((start, timeout, marker)) = &smoke {
             let reached = marker.load(Ordering::Relaxed);
-            let failed = args.storage_smoke.is_some() && storage_failed.load(Ordering::Relaxed);
+            let failed = smoke_failed.load(Ordering::Relaxed);
             if reached || failed || cycle_count & 0xfff == 0 {
                 let elapsed = start.elapsed();
                 if failed {

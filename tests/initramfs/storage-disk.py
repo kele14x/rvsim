@@ -12,6 +12,7 @@ parser.add_argument("operation", choices=["create", "sha256"])
 parser.add_argument("image", type=Path)
 parser.add_argument("--mke2fs", default="mke2fs")
 parser.add_argument("--debugfs", default="debugfs")
+parser.add_argument("--init", type=Path)
 args = parser.parse_args()
 
 if args.operation == "sha256":
@@ -26,6 +27,8 @@ else:
     for tool in [args.mke2fs, args.debugfs]:
         if shutil.which(tool) is None:
             parser.error(f"{tool} not found; install e2fsprogs on the image builder")
+    if args.init is not None and not args.init.is_file():
+        parser.error("init must be a regular file")
     with args.image.open("xb") as image:
         image.truncate(16 * 1024 * 1024)
     try:
@@ -35,7 +38,18 @@ else:
             text.write_bytes(b"Hello from /dev/vda!\n")
             text.chmod(0o644)
             root.chmod(0o755)
-            for path in [text, root]:
+            paths = [text]
+            if args.init is not None:
+                for name in ["dev", "proc", "sys", "sbin"]:
+                    directory = root / name
+                    directory.mkdir(mode=0o755)
+                    directory.chmod(0o755)
+                    paths.append(directory)
+                init = root / "sbin/init"
+                shutil.copyfile(args.init, init)
+                init.chmod(0o755)
+                paths.append(init)
+            for path in [*paths, root]:
                 os.utime(path, (1700000000, 1700000000))
             env = {**os.environ, "E2FSPROGS_FAKE_TIME": "1700000000"}
             subprocess.run([
@@ -45,10 +59,12 @@ else:
                 "-E", "root_owner=0:0,hash_seed=7adeb7d0-6ba8-4f5b-83d6-bebd1649986d,lazy_itable_init=0,lazy_journal_init=0",
                 "-d", str(root), str(args.image),
             ], check=True, env=env)
-            for field, value in [("uid", "0"), ("gid", "0"), ("atime", "1700000000"),
-                                 ("mtime", "1700000000"), ("ctime", "1700000000"), ("crtime", "1700000000")]:
-                subprocess.run([args.debugfs, "-w", "-R", f"set_inode_field /hello.txt {field} {value}",
-                                str(args.image)], check=True, env=env)
+            for path in paths:
+                guest_path = "/" + path.relative_to(root).as_posix()
+                for field, value in [("uid", "0"), ("gid", "0"), ("atime", "1700000000"),
+                                     ("mtime", "1700000000"), ("ctime", "1700000000"), ("crtime", "1700000000")]:
+                    subprocess.run([args.debugfs, "-w", "-R", f"set_inode_field {guest_path} {field} {value}",
+                                    str(args.image)], check=True, env=env)
     except BaseException:
         args.image.unlink()
         raise

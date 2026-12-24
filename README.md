@@ -401,6 +401,49 @@ PLIC source 1, and one split queue; indirect descriptors and event-index
 features are not advertised. The existing `linux-smoke` target, kernel
 fixture, and device tree remain separate and unchanged.
 
+### Disk-root Linux smoke test
+
+This uses a separate kernel with `CONFIG_BLK_DEV_INITRD` disabled, so no
+embedded `/init` takes precedence over the disk. On the Linux guest builder:
+
+```bash
+make -j"$(nproc)" linux-rootfs-build
+make rootfs-disk
+```
+
+Outputs are `tests/linux-bin/rootfs/Image`, `tests/device-tree-bin/rootfs.dtb`,
+`tests/linux-bin/rootfs/init`, and `tests/linux-bin/rootfs/rootfs.raw`.
+The 16 MiB ext4 image contains the statically linked RV32 executable at
+`/sbin/init`, `hello.txt`, and `/dev`, `/proc`, and `/sys` directories; it is not
+an interactive shell. The builder requires LLVM and e2fsprogs and refuses to
+overwrite an existing image. Repeated builds in the same environment produce
+identical images when the init executable is unchanged.
+
+The dedicated DTB specifies `root=/dev/vda rootfstype=ext4 ro rootwait
+init=/sbin/init`. Linux mounts the entire device as its root filesystem and
+mounts devtmpfs at `/dev` before starting PID 1. The disk `/sbin/init` verifies
+PID 1, ext4 and read-only status of `/`, `BLKROGET` on `/dev/vda`, and the exact
+contents of `/hello.txt`, then prints `RVSIM_ROOTFS_OK`.
+
+On the simulator host, run:
+
+```bash
+make rootfs-smoke
+# Or copy Image, rootfs.dtb, fw_jump.elf, and rootfs.raw to one directory:
+make rootfs-smoke ROOTFS_SMOKE_ARTIFACTS=/path/to/rootfs-artifacts \
+    ROOTFS_DISK=/path/to/rootfs-artifacts/rootfs.raw
+```
+
+Running prebuilt artifacts requires neither LLVM nor e2fsprogs. The test uses
+its own success/failure markers, checks unchanged backing-image SHA-256 even
+on failure, and saves `target/rootfs-smoke.log`. Override `ROOTFS_DISK`,
+`ROOTFS_SMOKE_TIMEOUT` (default 120 seconds), or `ROOTFS_SMOKE_LOG` as needed.
+`RVSIM_ROOTFS_FAIL stage=N` identifies PID, root filesystem, block-device
+read-only status, file open, read/length, and contents checks at stages 1–6.
+A missing or non-executable `/sbin/init`, or an invalid filesystem, cannot
+reach the marker and fails by timeout; the kernel diagnostics remain in the
+log. The existing boot and storage smoke fixtures remain separate.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |
