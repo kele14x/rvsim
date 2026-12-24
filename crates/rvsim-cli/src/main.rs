@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::process;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,6 +15,48 @@ use rvsim_mem::clint::Clint;
 use rvsim_mem::flat::FlatMemory;
 use rvsim_mem::plic::Plic;
 use rvsim_mem::uart::Uart;
+
+static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn request_exit(signal: libc::c_int) {
+    EXIT_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+struct SignalGuard {
+    original: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl SignalGuard {
+    fn install() -> std::io::Result<Self> {
+        EXIT_SIGNAL.store(0, Ordering::Relaxed);
+        let mut guard = Self {
+            original: Vec::new(),
+        };
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = request_exit as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut original = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut original) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                guard.original.push((signal, original));
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signal, original) in &self.original {
+            unsafe {
+                libc::sigaction(*signal, original, std::ptr::null_mut());
+            }
+        }
+    }
+}
 
 struct TermiosGuard {
     original: libc::termios,
@@ -71,6 +114,7 @@ struct CliArgs {
     load_base: Option<u32>,
     kernel_path: Option<String>,
     kernel_addr: u32,
+    tohost_elf: Option<String>,
     max_cycles: Option<u64>,
 }
 
@@ -83,6 +127,7 @@ fn parse_args() -> CliArgs {
     let mut kernel_path: Option<String> = None;
     let mut kernel_addr: u32 = DEFAULT_KERNEL_ADDR;
     let mut max_cycles: Option<u64> = None;
+    let mut tohost_elf: Option<String> = None;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -139,6 +184,12 @@ fn parse_args() -> CliArgs {
                     process::exit(2);
                 });
             }
+            "--tohost-elf" => {
+                tohost_elf = Some(iter.next().unwrap_or_else(|| {
+                    eprintln!("--tohost-elf requires a payload ELF path");
+                    process::exit(2);
+                }));
+            }
             "--max-cycles" => {
                 let v = iter.next().unwrap_or_else(|| {
                     eprintln!("--max-cycles requires a number");
@@ -181,6 +232,7 @@ fn parse_args() -> CliArgs {
         load_base,
         kernel_path,
         kernel_addr,
+        tohost_elf,
         max_cycles,
     }
 }
@@ -214,7 +266,77 @@ fn print_usage() {
         "  --kernel-addr <addr>  Where to load the kernel (default 0x{:08x}).",
         DEFAULT_KERNEL_ADDR
     );
+    eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
+}
+
+fn load_segments(
+    ram: &mut FlatMemory,
+    elf: &Elf<'_>,
+    data: &[u8],
+    base: u32,
+) -> Result<(), String> {
+    if elf.is_64 || !elf.little_endian || elf.header.e_machine != header::EM_RISCV {
+        return Err("expected a little-endian RV32 ELF".to_string());
+    }
+    for ph in &elf.program_headers {
+        if ph.p_type != goblin::elf::program_header::PT_LOAD {
+            continue;
+        }
+        if ph.p_filesz > ph.p_memsz {
+            return Err("segment file size exceeds memory size".to_string());
+        }
+        let start = usize::try_from(ph.p_offset).map_err(|_| "segment file offset is too large")?;
+        let size = usize::try_from(ph.p_filesz).map_err(|_| "segment file size is too large")?;
+        let end = start
+            .checked_add(size)
+            .ok_or("segment file range overflows")?;
+        let bytes = data
+            .get(start..end)
+            .ok_or("segment extends beyond ELF file")?;
+        let address = ph
+            .p_paddr
+            .checked_add(u64::from(base))
+            .ok_or("segment address overflows")?;
+        let memory_end = address
+            .checked_add(ph.p_memsz)
+            .ok_or("segment memory range overflows")?;
+        if address < u64::from(RAM_BASE) || memory_end > u64::from(RAM_BASE) + RAM_SIZE as u64 {
+            return Err("segment does not fit in RAM".to_string());
+        }
+        let address = u32::try_from(address).map_err(|_| "segment address exceeds RV32")?;
+        ram.load(address, bytes)
+            .map_err(|_| "segment does not fit in RAM")?;
+    }
+    Ok(())
+}
+
+fn find_tohost(elf: &Elf<'_>, base: u32) -> Result<Option<u32>, String> {
+    let Some(symbol) = elf.syms.iter().find(|symbol| {
+        symbol.st_shndx != goblin::elf::section_header::SHN_UNDEF as usize
+            && elf.strtab.get_at(symbol.st_name) == Some("tohost")
+    }) else {
+        return Ok(None);
+    };
+    let relocation = if symbol.st_shndx == goblin::elf::section_header::SHN_ABS as usize {
+        0
+    } else {
+        base
+    };
+    let address = symbol
+        .st_value
+        .checked_add(u64::from(relocation))
+        .ok_or("tohost address overflows")?;
+    let end = address.checked_add(4).ok_or("tohost range overflows")?;
+    if address < u64::from(RAM_BASE)
+        || end > u64::from(RAM_BASE) + RAM_SIZE as u64
+        || address & 3 != 0
+    {
+        return Err("tohost does not name an aligned word in RAM".to_string());
+    }
+    Ok(Some(
+        u32::try_from(address).map_err(|_| "tohost address exceeds RV32")?,
+    ))
 }
 
 fn main() {
@@ -238,22 +360,6 @@ fn run(args: CliArgs) -> i32 {
     let uart = Uart::new(Box::new(std::io::stdout()), rx_queue.clone());
     let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
 
-    let _termios_guard = if args.kernel_path.is_some() {
-        let guard = set_minimal_raw_mode();
-        let rq = rx_queue.clone();
-        thread::spawn(move || {
-            let mut stdin = std::io::stdin().lock();
-            let mut buf = [0u8; 1];
-            // With ISIG enabled, Ctrl-C generates SIGINT naturally — no manual check needed.
-            while stdin.read(&mut buf).unwrap_or(0) > 0 {
-                rq.lock().unwrap().push_back(buf[0]);
-            }
-        });
-        guard
-    } else {
-        None
-    };
-
     // For PIE firmware (ET_DYN, e.g. OpenSBI fw_jump.elf), p_paddr is a
     // *relative* offset — the previous stage chooses the load base. Default
     // to FW_TEXT_START. Fixed-address ELFs (ET_EXEC, e.g. riscv-tests) are
@@ -268,17 +374,9 @@ fn run(args: CliArgs) -> i32 {
         0
     };
 
-    // Load segments
-    for ph in &elf.program_headers {
-        if ph.p_type == goblin::elf::program_header::PT_LOAD {
-            let file_offset = ph.p_offset as usize;
-            let file_size = ph.p_filesz as usize;
-            let vaddr = (ph.p_paddr as u32).wrapping_add(load_base);
-            if file_size > 0 {
-                bus.ram
-                    .load(vaddr, &elf_data[file_offset..file_offset + file_size]);
-            }
-        }
+    if let Err(error) = load_segments(&mut bus.ram, &elf, &elf_data, load_base) {
+        eprintln!("Failed to load ELF: {}", error);
+        return 1;
     }
 
     // Load raw kernel image first (before DTB), so the DTB can overwrite
@@ -291,8 +389,7 @@ fn run(args: CliArgs) -> i32 {
                 return 1;
             }
         };
-        let end = (args.kernel_addr as u64).saturating_add(kernel.len() as u64);
-        if args.kernel_addr < RAM_BASE || end > RAM_BASE as u64 + RAM_SIZE as u64 {
+        if bus.ram.load(args.kernel_addr, &kernel).is_err() {
             eprintln!(
                 "Kernel does not fit in RAM: addr=0x{:08x} len=0x{:x} ram=[0x{:08x},0x{:08x})",
                 args.kernel_addr,
@@ -302,7 +399,6 @@ fn run(args: CliArgs) -> i32 {
             );
             return 1;
         }
-        bus.ram.load(args.kernel_addr, &kernel);
         eprintln!(
             "Loaded kernel ({} bytes) at 0x{:08x}",
             kernel.len(),
@@ -319,8 +415,7 @@ fn run(args: CliArgs) -> i32 {
                 return 1;
             }
         };
-        let end = (args.dtb_addr as u64).saturating_add(dtb.len() as u64);
-        if args.dtb_addr < RAM_BASE || end > RAM_BASE as u64 + RAM_SIZE as u64 {
+        if bus.ram.load(args.dtb_addr, &dtb).is_err() {
             eprintln!(
                 "DTB does not fit in RAM: addr=0x{:08x} len=0x{:x} ram=[0x{:08x},0x{:08x})",
                 args.dtb_addr,
@@ -330,25 +425,73 @@ fn run(args: CliArgs) -> i32 {
             );
             return 1;
         }
-        bus.ram.load(args.dtb_addr, &dtb);
         Some(args.dtb_addr)
     } else {
         None
     };
 
-    // Find tohost symbol
-    let tohost_addr = elf
-        .syms
-        .iter()
-        .find(|sym| elf.strtab.get_at(sym.st_name) == Some("tohost"))
-        .map(|sym| sym.st_value as u32);
+    let tohost_result = if let Some(path) = &args.tohost_elf {
+        fs::read(path)
+            .map_err(|error| format!("cannot read {}: {}", path, error))
+            .and_then(|data| {
+                let payload = Elf::parse(&data).map_err(|error| error.to_string())?;
+                let base = if payload.header.e_type == header::ET_DYN {
+                    args.kernel_addr
+                } else {
+                    0
+                };
+                find_tohost(&payload, base)?
+                    .ok_or_else(|| "payload ELF has no defined tohost symbol".to_string())
+                    .map(Some)
+            })
+    } else {
+        find_tohost(&elf, load_base)
+    };
+    let tohost_addr = match tohost_result {
+        Ok(address) => address,
+        Err(error) => {
+            eprintln!("Invalid tohost symbol: {}", error);
+            return 1;
+        }
+    };
 
     if tohost_addr.is_none() && dtb_loaded_at.is_none() {
         // Only warn for riscv-tests-style binaries; a real kernel boot won't have tohost.
         eprintln!("Warning: 'tohost' symbol not found in ELF");
     }
 
-    let entry = (elf.entry as u32).wrapping_add(load_base);
+    let entry = match elf
+        .entry
+        .checked_add(u64::from(load_base))
+        .and_then(|value| u32::try_from(value).ok())
+    {
+        Some(entry) => entry,
+        None => {
+            eprintln!("ELF entry address exceeds RV32 address space");
+            return 1;
+        }
+    };
+    let _signal_guard = match SignalGuard::install() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("Failed to install signal handlers: {}", error);
+            return 1;
+        }
+    };
+    let _termios_guard = if args.kernel_path.is_some() {
+        let guard = set_minimal_raw_mode();
+        let rq = rx_queue.clone();
+        thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 1];
+            while stdin.read(&mut buf).unwrap_or(0) > 0 {
+                rq.lock().unwrap().push_back(buf[0]);
+            }
+        });
+        guard
+    } else {
+        None
+    };
     let mut hart = Hart::new(entry);
 
     // Standard RISC-V boot handoff: a0 = hartid, a1 = dtb pointer (or 0 if absent).
@@ -364,6 +507,11 @@ fn run(args: CliArgs) -> i32 {
     let mut last_pcs: [u32; 8] = [0; 8];
     let mut pc_idx: usize = 0;
     for _ in 0..max_cycles {
+        let signal = EXIT_SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            eprintln!("Interrupted by signal {}", signal);
+            return 128 + signal;
+        }
         bus.tick(cycle_count);
         hart.mtime = cycle_count;
         let pending = bus.pending_interrupts();

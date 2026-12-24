@@ -79,7 +79,7 @@ impl Plic {
 
     fn is_interrupted(&self, ctx: usize) -> bool {
         let s = self.state.borrow();
-        let candidates = s.pending & s.enable[ctx] & !s.claimed[ctx] & !1;
+        let candidates = s.pending & s.enable[ctx] & !(s.claimed[0] | s.claimed[1]) & !1;
         if candidates == 0 {
             return false;
         }
@@ -93,7 +93,7 @@ impl Plic {
 
     fn claim(&self, ctx: usize) -> u32 {
         let mut s = self.state.borrow_mut();
-        let candidates = s.pending & s.enable[ctx] & !s.claimed[ctx] & !1;
+        let candidates = s.pending & s.enable[ctx] & !(s.claimed[0] | s.claimed[1]) & !1;
         if candidates == 0 {
             return 0;
         }
@@ -243,6 +243,32 @@ impl Plic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_are_exclusive_across_contexts_until_owner_completes() {
+        for owner in [CTX_M, CTX_S] {
+            let other = 1 - owner;
+            let plic = Plic::new();
+            plic.write32(4, 1).unwrap();
+            plic.write32(8, 1).unwrap();
+            plic.write32(0x2000, 6).unwrap();
+            plic.write32(0x2080, 6).unwrap();
+            plic.set_pending(1);
+            assert_eq!(plic.claim(owner), 1);
+            plic.set_pending(1);
+            assert!(!plic.is_interrupted(owner));
+            assert!(!plic.is_interrupted(other));
+            assert_eq!(plic.claim(other), 0);
+            plic.complete(other, 1);
+            assert_eq!(plic.claim(other), 0);
+            plic.set_pending(2);
+            assert_eq!(plic.claim(other), 2);
+            plic.complete(owner, 1);
+            assert!(plic.is_interrupted(other));
+            assert_eq!(plic.claim(other), 1);
+            assert_eq!(plic.claim(owner), 0);
+        }
+    }
 
     #[test]
     fn no_interrupt_at_reset() {

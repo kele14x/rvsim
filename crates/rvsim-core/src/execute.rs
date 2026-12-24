@@ -1245,9 +1245,10 @@ fn check_fs(hart: &Hart) -> Result<(), TrapInfo> {
 }
 
 fn accrue_flags(hart: &mut Hart, flags: u32) {
-    if flags != 0 {
-        let fcsr = hart.csrs.read_raw(CSR_FCSR);
+    let fcsr = hart.csrs.read_raw(CSR_FCSR);
+    if fcsr | flags != fcsr {
         hart.csrs.write_raw(CSR_FCSR, fcsr | flags);
+        mark_fs_dirty(hart);
     }
 }
 
@@ -1582,11 +1583,23 @@ where
         return Err(TrapInfo::new(Trap::StoreAddressMisaligned, va));
     }
     hart.reservation = None;
-    let pa_load = hart.translate_sized(mem, va, AccessType::Load, 4)?;
+    let pa_load = hart
+        .translate_sized(mem, va, AccessType::Load, 4)
+        .map_err(|error| {
+            let cause = if error.cause == Trap::LoadPageFault.cause_code() {
+                Trap::StorePageFault
+            } else {
+                Trap::StoreAccessFault
+            };
+            TrapInfo::new(cause, va)
+        })?;
     let pa_store = hart.translate_sized(mem, va, AccessType::Store, 4)?;
-    let old = mem.read32(pa_load)?;
+    let old = mem
+        .read32(pa_load)
+        .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va))?;
     let new = op(old);
-    mem.write32(pa_store, new)?;
+    mem.write32(pa_store, new)
+        .map_err(|_| TrapInfo::new(Trap::StoreAccessFault, va))?;
     Ok(old)
 }
 
@@ -1625,6 +1638,164 @@ mod tests {
 
     fn run(hart: &mut Hart, inst: Instruction) {
         execute(hart, &mut EmptyMemory, inst, 0).unwrap();
+    }
+
+    #[test]
+    fn exact_subnormal_results_do_not_raise_underflow() {
+        for mode in 0..5 {
+            let hart = fp_hart(mode);
+            let round = resolve_rm(&hart, 7).unwrap();
+            assert_eq!(
+                f32_mul(f32::MIN_POSITIVE, 0.5, round),
+                (f32::from_bits(0x00400000), 0)
+            );
+            assert_eq!(
+                f32_div(f32::MIN_POSITIVE, 2.0, round),
+                (f32::from_bits(0x00400000), 0)
+            );
+            assert_eq!(
+                f64_mul(f64::MIN_POSITIVE, 0.5, round),
+                (f64::from_bits(0x0008000000000000), 0)
+            );
+            assert_eq!(
+                f64_div(f64::MIN_POSITIVE, 2.0, round),
+                (f64::from_bits(0x0008000000000000), 0)
+            );
+            assert_eq!(f32_div(f32::from_bits(1), 2.0, round).1, UF | NX);
+            assert_eq!(f64_div(f64::from_bits(1), 2.0, round).1, UF | NX);
+        }
+    }
+
+    #[test]
+    fn fp_csr_instructions_trap_when_fs_is_off() {
+        for csr in [crate::csr::CSR_FFLAGS, crate::csr::CSR_FRM, CSR_FCSR] {
+            let instructions = [
+                Instruction::Csrrw { rd: 3, rs1: 1, csr },
+                Instruction::Csrrs { rd: 3, rs1: 0, csr },
+                Instruction::Csrrc { rd: 3, rs1: 1, csr },
+                Instruction::Csrrwi {
+                    rd: 3,
+                    uimm: 1,
+                    csr,
+                },
+                Instruction::Csrrsi {
+                    rd: 3,
+                    uimm: 0,
+                    csr,
+                },
+                Instruction::Csrrci {
+                    rd: 3,
+                    uimm: 1,
+                    csr,
+                },
+            ];
+            for instruction in instructions {
+                let mut hart = Hart::new(0);
+                hart.regs.set(3, 0x1234);
+                assert_eq!(
+                    execute(&mut hart, &mut EmptyMemory, instruction, 0)
+                        .unwrap_err()
+                        .cause,
+                    Trap::IllegalInstruction.cause_code()
+                );
+                assert_eq!(hart.regs.get(3), 0x1234);
+                assert_eq!(hart.csrs.read_raw(CSR_FCSR), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn integer_fp_results_dirty_fs_only_when_flags_change() {
+        for state in [1, 2] {
+            let mut hart = fp_hart(0);
+            hart.csrs.write_raw(CSR_MSTATUS, state << 13);
+            hart.fregs.set_f32(1, f32::NAN.to_bits());
+            hart.fregs.set_f32(2, 1.0f32.to_bits());
+            run(
+                &mut hart,
+                Instruction::FltS {
+                    rd: 3,
+                    rs1: 1,
+                    rs2: 2,
+                },
+            );
+            assert_eq!(hart.csrs.read_raw(CSR_FCSR), NV);
+            assert_eq!(
+                hart.csrs.read_raw(CSR_MSTATUS) & MSTATUS_FS_MASK,
+                MSTATUS_FS_DIRTY
+            );
+            hart.csrs.write_raw(CSR_MSTATUS, state << 13);
+            run(
+                &mut hart,
+                Instruction::FltS {
+                    rd: 3,
+                    rs1: 1,
+                    rs2: 2,
+                },
+            );
+            assert_eq!(
+                hart.csrs.read_raw(CSR_MSTATUS) & MSTATUS_FS_MASK,
+                state << 13
+            );
+            hart.csrs.write_raw(CSR_FCSR, 0);
+            hart.fregs.set_f32(1, 1.5f32.to_bits());
+            run(
+                &mut hart,
+                Instruction::FcvtWS {
+                    rd: 3,
+                    rs1: 1,
+                    rm: 0,
+                },
+            );
+            assert_eq!(hart.csrs.read_raw(CSR_FCSR), NX);
+            assert_eq!(
+                hart.csrs.read_raw(CSR_MSTATUS) & MSTATUS_FS_MASK,
+                MSTATUS_FS_DIRTY
+            );
+        }
+    }
+
+    #[test]
+    fn amo_physical_read_and_write_errors_keep_store_category_and_va() {
+        struct FailingMemory(bool);
+        impl Memory for FailingMemory {
+            fn read8(&self, _: u32) -> Result<u8, Trap> {
+                unreachable!()
+            }
+            fn read16(&self, _: u32) -> Result<u16, Trap> {
+                unreachable!()
+            }
+            fn read32(&self, _: u32) -> Result<u32, Trap> {
+                if self.0 {
+                    Ok(1)
+                } else {
+                    Err(Trap::LoadAccessFault)
+                }
+            }
+            fn write8(&mut self, _: u32, _: u8) -> Result<(), Trap> {
+                unreachable!()
+            }
+            fn write16(&mut self, _: u32, _: u16) -> Result<(), Trap> {
+                unreachable!()
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), Trap> {
+                Err(Trap::StoreAccessFault)
+            }
+        }
+        for readable in [false, true] {
+            let mut hart = Hart::new(0);
+            assert_eq!(
+                amo_load_store(&mut hart, &mut FailingMemory(readable), 0x1234, |old| old
+                    + 1),
+                Err(TrapInfo::new(Trap::StoreAccessFault, 0x1234))
+            );
+        }
+        let mut hart = Hart::new(0);
+        hart.priv_mode = crate::cpu::PRIV_U;
+        assert_eq!(
+            amo_load_store(&mut hart, &mut EmptyMemory, 0x1234, |old| old),
+            Err(TrapInfo::new(Trap::StoreAccessFault, 0x1234))
+        );
     }
 
     #[test]

@@ -128,6 +128,9 @@ riscv-tests: build $(RISCV_TESTS_STAMP)
 	done; \
 	if [ $$fail -gt 0 ]; then printf "Failures:$$fails\n"; fi; \
 	echo "riscv-tests: PASS=$$pass FAIL=$$fail"; \
+	if [ $$((pass+fail)) -eq 0 ]; then \
+		echo "Error: no ISA test binaries found" >&2; exit 1; \
+	fi; \
 	[ $$fail -eq 0 ]
 
 # Remove built artifacts and copied binaries so the next riscv-tests
@@ -198,7 +201,8 @@ opensbi: release-build $(OPENSBI_STAMP) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \
-		--kernel $(OPENSBI_PAYLOAD_BIN)
+		--kernel $(OPENSBI_PAYLOAD_BIN) \
+		--tohost-elf $(OPENSBI_PAYLOAD_ELF)
 
 opensbi-clean:
 	@if [ -f $(OPENSBI_DIR)/Makefile ]; then \

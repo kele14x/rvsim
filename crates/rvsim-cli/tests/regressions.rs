@@ -1,0 +1,337 @@
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "rvsim-regression-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn put16(data: &mut [u8], offset: usize, value: u16) {
+    data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put32(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn elf32(address: u32, pie: bool, tohost: bool, report_pass: bool) -> Vec<u8> {
+    let mut data = vec![0; 0x2a0];
+    data[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    put16(&mut data, 16, if pie { 3 } else { 2 });
+    put16(&mut data, 18, 243);
+    put32(&mut data, 20, 1);
+    put32(&mut data, 24, address);
+    put32(&mut data, 28, 52);
+    put32(&mut data, 32, 0x200);
+    put16(&mut data, 40, 52);
+    put16(&mut data, 42, 32);
+    put16(&mut data, 44, 1);
+    put16(&mut data, 46, 40);
+    put16(&mut data, 48, 4);
+    for (offset, value) in [
+        (52, 1),
+        (56, 0x100),
+        (60, address),
+        (64, address),
+        (68, 64),
+        (72, 64),
+        (76, 7),
+        (80, 0x1000),
+    ] {
+        put32(&mut data, offset, value);
+    }
+    let code: &[u32] = if report_pass {
+        &[0x00000097, 0x00100113, 0x0220a023, 0x0000006f]
+    } else {
+        &[0x0000006f]
+    };
+    for (index, instruction) in code.iter().enumerate() {
+        put32(&mut data, 0x100 + index * 4, *instruction);
+    }
+    let text = 0x200 + 40;
+    put32(&mut data, text + 4, 1);
+    put32(&mut data, text + 8, 7);
+    put32(&mut data, text + 12, address);
+    put32(&mut data, text + 16, 0x100);
+    put32(&mut data, text + 20, 64);
+    put32(&mut data, text + 32, 4);
+    let symbols = 0x200 + 80;
+    for (offset, value) in [
+        (4, 2),
+        (16, 0x140),
+        (20, 32),
+        (24, 3),
+        (28, 1),
+        (32, 4),
+        (36, 16),
+    ] {
+        put32(&mut data, symbols + offset, value);
+    }
+    let strings = 0x200 + 120;
+    put32(&mut data, strings + 4, 3);
+    put32(&mut data, strings + 16, 0x180);
+    put32(&mut data, strings + 20, 8);
+    put32(&mut data, strings + 32, 1);
+    data[0x180..0x188].copy_from_slice(b"\0tohost\0");
+    if tohost {
+        put32(&mut data, 0x150, 1);
+        put32(&mut data, 0x154, address + 32);
+        put32(&mut data, 0x158, 8);
+        data[0x15c] = 0x11;
+        put16(&mut data, 0x15e, 1);
+    }
+    data
+}
+
+fn simulator(path: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rvsim-cli"));
+    command.arg(path).args(["--max-cycles", "32"]);
+    command
+        .env_remove("RVSIM_TRACE")
+        .env_remove("RVSIM_SBI_LOG")
+        .env_remove("RVSIM_UART_TRACE");
+    command
+}
+
+fn assert_pass(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "PASS");
+}
+
+#[test]
+fn fixed_and_pie_tohost_addresses_report_pass() {
+    let directory = TestDirectory::new();
+    for (address, pie) in [(0x80000000, false), (0, true)] {
+        let path = directory.write("program.elf", &elf32(address, pie, true, true));
+        assert_pass(simulator(&path).output().unwrap());
+        if pie {
+            assert_pass(
+                simulator(&path)
+                    .args(["--load-base", "0x81000000"])
+                    .output()
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_elf_segment_ranges_fail_without_panicking() {
+    let directory = TestDirectory::new();
+    for (offset, value, message) in [
+        (56, 0xfffffff0, "beyond ELF file"),
+        (68, 65, "file size exceeds memory size"),
+        (64, 0x7fffffff, "does not fit in RAM"),
+        (64, 0x8ffffff0, "does not fit in RAM"),
+        (72, 0x10000001, "does not fit in RAM"),
+    ] {
+        let mut data = elf32(0x80000000, false, true, true);
+        put32(&mut data, offset, value);
+        let path = directory.write("invalid.elf", &data);
+        let output = simulator(&path).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+    let path = directory.write("overflow.elf", &elf32(0x80000000, true, false, false));
+    let output = simulator(&path)
+        .args(["--load-base", "0x80000000"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not fit in RAM"));
+}
+
+#[test]
+fn out_of_range_and_undefined_tohost_symbols_are_not_aliased() {
+    let directory = TestDirectory::new();
+    let mut data = elf32(0x80000000, false, true, true);
+    put32(&mut data, 0x154, 0x8fffffff);
+    let path = directory.write("bad-symbol.elf", &data);
+    let output = simulator(&path).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid tohost symbol"));
+    put32(&mut data, 0x154, 0x80000020);
+    put16(&mut data, 0x15e, 0);
+    let path = directory.write("undefined-symbol.elf", &data);
+    let output = simulator(&path).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symbol not found"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("TIMEOUT"));
+}
+
+#[test]
+fn raw_payload_uses_companion_elf_symbols_without_loading_it() {
+    let directory = TestDirectory::new();
+    let mut firmware = elf32(0x80000000, false, false, false);
+    put32(&mut firmware, 0x100, 0x804000b7);
+    put32(&mut firmware, 0x104, 0x00008067);
+    let firmware = directory.write("firmware.elf", &firmware);
+    let mut payload = elf32(0x80400000, false, true, true);
+    let raw = directory.write("payload.bin", &payload[0x100..0x140]);
+    payload[0x100..0x140].fill(0);
+    let symbols = directory.write("payload.elf", &payload);
+    assert_pass(
+        simulator(&firmware)
+            .arg("--kernel")
+            .arg(raw)
+            .arg("--tohost-elf")
+            .arg(symbols)
+            .output()
+            .unwrap(),
+    );
+}
+
+fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("simulator did not exit within ten seconds");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn termios(fd: &OwnedFd) -> libc::termios {
+    unsafe {
+        let mut attributes = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut attributes), 0);
+        attributes
+    }
+}
+
+#[test]
+fn signals_restore_terminal_canonical_mode_and_echo() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, false, false));
+    let kernel = directory.write("kernel.bin", &[]);
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (master, slave) = unsafe {
+            let mut master = -1;
+            let mut slave = -1;
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let mut original = termios(&slave);
+        original.c_lflag |= libc::ICANON | libc::ECHO;
+        unsafe {
+            assert_eq!(
+                libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &original),
+                0
+            );
+        }
+        let mut child = simulator(&firmware)
+            .args(["--max-cycles", "1000000000", "--kernel"])
+            .arg(&kernel)
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while termios(&slave).c_lflag & (libc::ICANON | libc::ECHO) != 0 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("simulator exited before enabling raw input: {status}");
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("simulator did not enable raw input");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        unsafe {
+            assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
+        }
+        assert_eq!(wait_for_exit(&mut child).code(), Some(128 + signal));
+        assert_eq!(termios(&slave).c_lflag, original.c_lflag);
+        drop(master);
+    }
+}
+
+#[test]
+fn empty_isa_suite_fails_but_populated_suite_reports_results() {
+    let directory = TestDirectory::new();
+    let cargo = directory.write(
+        "fake-cargo",
+        b"#!/bin/sh\nprintf '%s\\n' \"$TEST_RESULT\"\n",
+    );
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let make = |result: &str| {
+        Command::new("make")
+            .current_dir(&root)
+            .args(["-o", "build", "-o"])
+            .arg(directory.0.join(".built"))
+            .arg("riscv-tests")
+            .arg(format!("RISCV_TESTS_BIN_DIR={}", directory.0.display()))
+            .arg("RISCV_TEST_SUITES=rv32ui-p")
+            .arg(format!("CARGO={}", cargo.display()))
+            .env("TEST_RESULT", result)
+            .output()
+            .unwrap()
+    };
+    directory.write("rv32ui-p-ignored.dump", b"ignored");
+    let output = make("PASS");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no ISA test binaries"));
+    directory.write("rv32ui-p-add", b"fixture");
+    let output = make("PASS");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("PASS=1 FAIL=0"));
+    let output = make("FAIL");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("PASS=0 FAIL=1"));
+}

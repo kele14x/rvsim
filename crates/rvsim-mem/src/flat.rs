@@ -14,9 +14,18 @@ impl FlatMemory {
         }
     }
 
-    pub fn load(&mut self, offset: u32, data: &[u8]) {
-        let start = offset.wrapping_sub(self.base) as usize;
-        self.data[start..start + data.len()].copy_from_slice(data);
+    pub fn load(&mut self, offset: u32, data: &[u8]) -> Result<(), Trap> {
+        let start = offset
+            .checked_sub(self.base)
+            .ok_or(Trap::StoreAccessFault)? as usize;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(Trap::StoreAccessFault)?;
+        self.data
+            .get_mut(start..end)
+            .ok_or(Trap::StoreAccessFault)?
+            .copy_from_slice(data);
+        Ok(())
     }
 
     fn offset(&self, addr: u32) -> Option<usize> {
@@ -90,6 +99,23 @@ impl Memory for FlatMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_checks_entire_range_without_partial_writes() {
+        let mut mem = FlatMemory::new(16, 0x80000000);
+        for (address, bytes) in [
+            (0x7fffffff, &[1][..]),
+            (0x8000000f, &[1, 2][..]),
+            (0x80000011, &[][..]),
+            (u32::MAX, &[1, 2][..]),
+        ] {
+            assert_eq!(mem.load(address, bytes), Err(Trap::StoreAccessFault));
+            assert_eq!(mem.read8(0x8000000f), Ok(0));
+        }
+        mem.load(0x8000000e, &[1, 2]).unwrap();
+        assert_eq!(mem.read16(0x8000000e), Ok(0x0201));
+        mem.load(0x80000010, &[]).unwrap();
+    }
 
     #[test]
     fn read_write_round_trip() {

@@ -98,13 +98,14 @@ pub fn translate_sized<M: Memory>(
     // Sv32 walk.
     let vpn = [(va >> 12) & 0x3FF, (va >> 22) & 0x3FF]; // vpn[0], vpn[1]
     let root_ppn = satp & 0x003F_FFFF;
-    let mut a = root_ppn.wrapping_mul(PAGE_SIZE);
+    let mut a = u64::from(root_ppn) * u64::from(PAGE_SIZE);
     let mut i: i32 = LEVELS - 1;
 
     let pte;
     let level;
     loop {
-        let pte_addr = a.wrapping_add(vpn[i as usize].wrapping_mul(4));
+        let pte_addr = u32::try_from(a + u64::from(vpn[i as usize]) * 4)
+            .map_err(|_| TrapInfo::new(access.access_fault(), va))?;
         pmp::check(hart, pte_addr, 4, va, AccessType::Load, PRIV_S)
             .map_err(|_| TrapInfo::new(access.access_fault(), va))?;
         let p = mem
@@ -131,7 +132,7 @@ pub fn translate_sized<M: Memory>(
         // Next-level page table base = PPN field shifted up to byte address.
         // PPN[1] = bits 31:20 of PTE, PPN[0] = bits 19:10.
         let ppn = (p >> 10) & 0x003F_FFFF;
-        a = ppn.wrapping_mul(PAGE_SIZE);
+        a = u64::from(ppn) * u64::from(PAGE_SIZE);
     }
 
     // Permission checks on the leaf PTE.
@@ -196,11 +197,12 @@ pub fn translate_sized<M: Memory>(
     let offset = va & 0xFFF;
     let pa = if level == 1 {
         // Megapage: PA[33:22] = ppn1, PA[21:12] = vpn[0]
-        (ppn1 << 22) | (vpn[0] << 12) | offset
+        (u64::from(ppn1) << 22) | u64::from((vpn[0] << 12) | offset)
     } else {
         // 4 KiB page: PA[33:22] = ppn1, PA[21:12] = ppn0
-        (ppn1 << 22) | (ppn0 << 12) | offset
+        (u64::from(ppn1) << 22) | u64::from((ppn0 << 12) | offset)
     };
+    let pa = u32::try_from(pa).map_err(|_| TrapInfo::new(access.access_fault(), va))?;
     pmp::check(hart, pa, len, va, access, eff_priv)?;
     Ok(pa)
 }
@@ -306,6 +308,97 @@ mod tests {
         hart.csrs.write_raw(CSR_SATP, (1 << 31) | 0x1);
         permissive_pmp(&mut hart);
         (hart, mem)
+    }
+
+    #[test]
+    fn sv32_high_physical_addresses_never_alias_low_memory() {
+        for access in [AccessType::Fetch, AccessType::Load, AccessType::Store] {
+            for high in [0x100000, 0x200000, 0x300000] {
+                for location in 0..4 {
+                    let (mut hart, mut mem) = setup_one_page(PTE_R | PTE_W | PTE_X);
+                    let flags = PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+                    match location {
+                        0 => hart.csrs.write_raw(CSR_SATP, 0x80000001 | high),
+                        1 => mem.write32(0x1000, pte(high | 2, PTE_V)).unwrap(),
+                        2 => mem.write32(0x200c, pte(high | 3, flags)).unwrap(),
+                        3 => mem.write32(0x1000, pte(high, flags)).unwrap(),
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(
+                        translate(&hart, &mem, 0x3abc, access),
+                        Err(TrapInfo::new(access.access_fault(), 0x3abc))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amo_page_faults_use_store_category_without_side_effects() {
+        use crate::decode::Instruction;
+        use crate::execute::execute;
+        let instructions = [
+            Instruction::AmoswapW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmoaddW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmoxorW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmoandW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmoorW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmominW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmomaxW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmominuW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+            Instruction::AmomaxuW {
+                rd: 3,
+                rs1: 1,
+                rs2: 2,
+            },
+        ];
+        for instruction in instructions {
+            for permissions in [PTE_X, PTE_R, PTE_R | PTE_W] {
+                let (mut hart, mut mem) = setup_one_page(permissions);
+                if permissions == PTE_R | PTE_W {
+                    mem.write32(0x200c, 0).unwrap();
+                }
+                hart.regs.set(1, 0x3000);
+                hart.regs.set(3, 0x55);
+                mem.write32(0x3000, 0x1234).unwrap();
+                let error = execute(&mut hart, &mut mem, instruction, 0).unwrap_err();
+                assert_eq!(error, TrapInfo::new(Trap::StorePageFault, 0x3000));
+                assert_eq!(hart.regs.get(3), 0x55);
+                assert_eq!(mem.read32(0x3000).unwrap(), 0x1234);
+            }
+        }
     }
 
     #[test]

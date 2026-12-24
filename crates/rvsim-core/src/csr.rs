@@ -223,6 +223,11 @@ impl CsrFile {
         if priv_mode < Self::min_priv(addr) {
             return Err(Trap::IllegalInstruction);
         }
+        if matches!(addr, CSR_FFLAGS | CSR_FRM | CSR_FCSR)
+            && self.regs[CSR_MSTATUS as usize] & MSTATUS_FS_MASK == 0
+        {
+            return Err(Trap::IllegalInstruction);
+        }
         // mcounteren / scounteren gating for the U/S-visible counters.
         // M-mode always reads; S-mode needs mcounteren[bit]; U-mode needs both.
         if priv_mode != 3 {
@@ -257,8 +262,12 @@ impl CsrFile {
             CSR_FRM => Ok((self.regs[CSR_FCSR as usize] >> 5) & 0x7),
             CSR_MSTATUS => Ok(mstatus_with_sd(self.regs[CSR_MSTATUS as usize])),
             CSR_SSTATUS => Ok(mstatus_with_sd(self.regs[CSR_MSTATUS as usize]) & SSTATUS_MASK),
-            CSR_SIE => Ok(self.regs[CSR_MIE as usize] & SIE_SIP_MASK),
-            CSR_SIP => Ok(self.regs[CSR_MIP as usize] & SIE_SIP_MASK),
+            CSR_SIE => {
+                Ok(self.regs[CSR_MIE as usize] & SIE_SIP_MASK & self.regs[CSR_MIDELEG as usize])
+            }
+            CSR_SIP => {
+                Ok(self.regs[CSR_MIP as usize] & SIE_SIP_MASK & self.regs[CSR_MIDELEG as usize])
+            }
             CSR_TSELECT | CSR_TDATA1 | CSR_TDATA2 | CSR_TCONTROL => Ok(0),
             _ if is_valid_csr(addr) => Ok(self.regs[addr as usize]),
             _ => Err(Trap::IllegalInstruction),
@@ -271,6 +280,12 @@ impl CsrFile {
         }
         if Self::is_read_only(addr) {
             return Err(Trap::IllegalInstruction);
+        }
+        if matches!(addr, CSR_FFLAGS | CSR_FRM | CSR_FCSR) {
+            if self.regs[CSR_MSTATUS as usize] & MSTATUS_FS_MASK == 0 {
+                return Err(Trap::IllegalInstruction);
+            }
+            self.regs[CSR_MSTATUS as usize] |= MSTATUS_FS_DIRTY;
         }
         match addr {
             CSR_CYCLE | CSR_CYCLEH | CSR_INSTRET | CSR_INSTRETH => Err(Trap::IllegalInstruction),
@@ -295,13 +310,36 @@ impl CsrFile {
                 Ok(())
             }
             CSR_SIE => {
-                self.regs[CSR_MIE as usize] =
-                    (self.regs[CSR_MIE as usize] & !SIE_SIP_MASK) | (val & SIE_SIP_MASK);
+                let mask = SIE_SIP_MASK & self.regs[CSR_MIDELEG as usize];
+                self.regs[CSR_MIE as usize] = (self.regs[CSR_MIE as usize] & !mask) | (val & mask);
                 Ok(())
             }
             CSR_SIP => {
-                self.regs[CSR_MIP as usize] =
-                    (self.regs[CSR_MIP as usize] & !MIP_SSIP) | (val & MIP_SSIP);
+                let mask = MIP_SSIP & self.regs[CSR_MIDELEG as usize];
+                self.regs[CSR_MIP as usize] = (self.regs[CSR_MIP as usize] & !mask) | (val & mask);
+                Ok(())
+            }
+            CSR_PMPCFG0..=CSR_PMPCFG3 => {
+                let old = self.regs[addr as usize];
+                let mut new = old;
+                for byte in 0..4 {
+                    let shift = byte * 8;
+                    if (old >> shift) as u8 & PMP_L == 0 {
+                        new = (new & !(0xff << shift)) | (val & (0xff << shift));
+                    }
+                }
+                self.regs[addr as usize] = new;
+                Ok(())
+            }
+            a if (CSR_PMPADDR0..CSR_PMPADDR0 + PMP_NUM_ENTRIES as u16).contains(&a) => {
+                let index = (a - CSR_PMPADDR0) as usize;
+                let locked = self.pmp_cfg(index) & PMP_L != 0;
+                let next_tor_locked = index + 1 < PMP_NUM_ENTRIES
+                    && self.pmp_cfg(index + 1) & (PMP_L | PMP_A_MASK)
+                        == PMP_L | (PMP_A_TOR << PMP_A_SHIFT);
+                if !locked && !next_tor_locked {
+                    self.regs[a as usize] = val;
+                }
                 Ok(())
             }
             CSR_TSELECT | CSR_TDATA1 | CSR_TDATA2 | CSR_TCONTROL => Ok(()),
@@ -316,6 +354,10 @@ impl CsrFile {
             }
             _ => Err(Trap::IllegalInstruction),
         }
+    }
+
+    fn pmp_cfg(&self, index: usize) -> u8 {
+        (self.regs[CSR_PMPCFG0 as usize + index / 4] >> ((index % 4) * 8)) as u8
     }
 
     /// Direct read of a register (bypasses privilege checks) — used internally by Hart
@@ -366,5 +408,101 @@ impl CsrFile {
         }
         self.regs[CSR_MSTATUS as usize] = v;
         priv_mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmp_locks_preserve_individual_config_bytes_and_addresses() {
+        for index in 0..PMP_NUM_ENTRIES {
+            let mut csrs = CsrFile::new();
+            let cfg = CSR_PMPCFG0 + (index / 4) as u16;
+            let shift = (index % 4) * 8;
+            csrs.write(CSR_PMPADDR0 + index as u16, 0x1234, 3).unwrap();
+            csrs.write(cfg, u32::from(PMP_L) << shift, 3).unwrap();
+            csrs.write(cfg, 0x1f1f1f1f, 3).unwrap();
+            assert_eq!(csrs.pmp_cfg(index), PMP_L);
+            for other in (index / 4 * 4)..(index / 4 * 4 + 4) {
+                if other != index {
+                    assert_eq!(csrs.pmp_cfg(other), 0x1f);
+                }
+            }
+            csrs.write(CSR_PMPADDR0 + index as u16, 0x5678, 3).unwrap();
+            assert_eq!(csrs.read_raw(CSR_PMPADDR0 + index as u16), 0x1234);
+        }
+    }
+
+    #[test]
+    fn locked_tor_also_locks_its_predecessor_address() {
+        for index in 1..PMP_NUM_ENTRIES {
+            for mode in [PMP_A_OFF, PMP_A_TOR, PMP_A_NA4, PMP_A_NAPOT] {
+                let mut csrs = CsrFile::new();
+                let previous = CSR_PMPADDR0 + index as u16 - 1;
+                csrs.write(previous, 0x100, 3).unwrap();
+                csrs.write(
+                    CSR_PMPCFG0 + (index / 4) as u16,
+                    u32::from(PMP_L | (mode << PMP_A_SHIFT)) << ((index % 4) * 8),
+                    3,
+                )
+                .unwrap();
+                csrs.write(previous, 0x200, 3).unwrap();
+                assert_eq!(
+                    csrs.read_raw(previous),
+                    if mode == PMP_A_TOR { 0x100 } else { 0x200 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn supervisor_interrupt_views_and_writes_follow_delegation() {
+        for delegated in [0, MIP_SSIP, MIP_STIP | MIP_SEIP, SIE_SIP_MASK] {
+            let mut csrs = CsrFile::new();
+            csrs.write_raw(CSR_MIDELEG, delegated);
+            csrs.write_raw(CSR_MIE, u32::MAX);
+            csrs.write_raw(CSR_MIP, u32::MAX);
+            assert_eq!(csrs.read(CSR_SIE, 0, 0, 0, 1), Ok(delegated));
+            assert_eq!(csrs.read(CSR_SIP, 0, 0, 0, 1), Ok(delegated));
+            csrs.write(CSR_SIE, 0, 1).unwrap();
+            csrs.write(CSR_SIP, 0, 1).unwrap();
+            assert_eq!(csrs.read_raw(CSR_MIE), !delegated);
+            assert_eq!(csrs.read_raw(CSR_MIP), !(delegated & MIP_SSIP));
+            csrs.write(CSR_SIE, u32::MAX, 1).unwrap();
+            csrs.write(CSR_SIP, u32::MAX, 1).unwrap();
+            assert_eq!(csrs.read_raw(CSR_MIE), u32::MAX);
+            assert_eq!(csrs.read_raw(CSR_MIP), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn floating_point_csrs_require_fs_and_writes_dirty_state() {
+        for privilege in [0, 1, 3] {
+            for csr in [CSR_FFLAGS, CSR_FRM, CSR_FCSR] {
+                let mut csrs = CsrFile::new();
+                csrs.write_raw(CSR_FCSR, 0x55);
+                assert_eq!(
+                    csrs.read(csr, 0, 0, 0, privilege),
+                    Err(Trap::IllegalInstruction)
+                );
+                assert_eq!(csrs.write(csr, 0, privilege), Err(Trap::IllegalInstruction));
+                assert_eq!(csrs.read_raw(CSR_FCSR), 0x55);
+                for state in 1..=3 {
+                    csrs.write_raw(CSR_MSTATUS, MSTATUS_MIE | (state << MSTATUS_FS_SHIFT));
+                    assert!(csrs.read(csr, 0, 0, 0, privilege).is_ok());
+                    assert_eq!(
+                        csrs.read_raw(CSR_MSTATUS) & MSTATUS_FS_MASK,
+                        state << MSTATUS_FS_SHIFT
+                    );
+                    csrs.write(csr, 0, privilege).unwrap();
+                    assert_eq!(
+                        csrs.read(CSR_MSTATUS, 0, 0, 0, 3),
+                        Ok(MSTATUS_MIE | MSTATUS_FS_DIRTY | MSTATUS_SD)
+                    );
+                }
+            }
+        }
     }
 }
