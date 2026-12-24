@@ -7,6 +7,7 @@
 
 CARGO        ?= cargo
 CARGO_FLAGS  ?=
+CROSS_COMPILE ?= riscv32-unknown-linux-gnu-
 
 # =============================================================================
 # Paths — each component has a source DIR and an output BIN_DIR
@@ -23,15 +24,13 @@ LINUX_DIR            := tests/linux
 LINUX_BIN_DIR        := tests/linux-bin
 LINUX_BUILD_DIR      := $(abspath $(LINUX_BIN_DIR)/build)
 LINUX_SMOKE_INIT     := tests/initramfs/smoke-init.S
+LINUX_INITRAMFS      ?= $(LINUX_BUILD_DIR)/initramfs.list
 
 # riscv-tests suite prefixes. Override on the command line, e.g.
 #   make riscv-tests RISCV_TEST_SUITES='rv32ui-p rv32uc-p'
 RISCV_TEST_SUITES    ?= rv32ui-p rv32um-p rv32ua-p rv32uc-p rv32uf-p rv32ud-p \
                          rv32mi-p rv32si-p rv32ui-v rv32um-v rv32ua-v rv32uc-v \
                          rv32uf-v rv32ud-v
-
-# Sentinel stamp (placed in bin dir to avoid rebuild loops)
-RISCV_TESTS_STAMP    := $(RISCV_TESTS_BIN_DIR)/.built
 
 # Compiled binaries
 OPENSBI_ELF          := $(OPENSBI_BIN_DIR)/fw_jump.elf
@@ -69,9 +68,9 @@ ROOTFS_SMOKE_LOG      ?= target/rootfs-smoke.log
 # Targets
 # =============================================================================
 
-.PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-clean \
+.PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-build riscv-tests-clean \
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
-        linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
+        busybox-build linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
         linux-rootfs-build rootfs-disk rootfs-smoke clean
 
 help:
@@ -83,15 +82,17 @@ help:
 	@echo "  fmt                Format with rustfmt"
 	@echo "  check              build + test + clippy"
 	@echo "  clean              cargo clean"
-	@echo "  riscv-tests        Run the full riscv-tests suite (auto-builds on first run)"
+	@echo "  riscv-tests        Build and run the RV32GC riscv-tests suite"
+	@echo "  riscv-tests-build  Build the RV32GC ISA tests with GNU without running"
 	@echo "  riscv-tests-clean  Remove built test binaries to force a fresh rebuild"
 	@echo "  device-tree        Compile device tree blob (auto-builds on first run)"
 	@echo "  device-tree-clean  Remove compiled device tree blob"
 	@echo "  opensbi            Boot OpenSBI with the hello payload"
-	@echo "  opensbi-build      Build RV32 OpenSBI firmware with LLVM without booting"
+	@echo "  opensbi-build      Build RV32 OpenSBI firmware with GNU without booting"
 	@echo "  opensbi-clean      Remove built OpenSBI binaries to force a fresh rebuild"
+	@echo "  busybox-build      Build the static GNU RV32 BusyBox initramfs (Linux host)"
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
-	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with LLVM (Linux host)"
+	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with GNU (Linux host)"
 	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
 	@echo "  linux-storage-build Build a separate Linux kernel for read-only storage verification"
 	@echo "  storage-disk       Generate the ext4 disk fixture containing hello.txt"
@@ -124,31 +125,22 @@ clean:
 # riscv-tests
 # =============================================================================
 
-# Sentinel file — runs fetch + build once, skipped on subsequent invocations
-# unless riscv-tests-clean was run.
-$(RISCV_TESTS_STAMP):
-	@# Fetch source if not already present (keeps stamp independent of PHONY fetch).
-	@if [ ! -f $(RISCV_TESTS_DIR)/configure ]; then \
-		git submodule update --init --recursive --depth 1 $(RISCV_TESTS_DIR); \
+riscv-tests-build:
+	@if [ ! -f "$(RISCV_TESTS_DIR)/env/p/riscv_test.h" ]; then \
+		git submodule update --init --recursive --depth 1 -- $(RISCV_TESTS_DIR); \
 	fi
-	cd $(RISCV_TESTS_DIR) && autoconf && ./configure --with-xlen=32
-	$(MAKE) -C $(RISCV_TESTS_DIR)
-	@mkdir -p $(RISCV_TESTS_BIN_DIR)
-	@cp $(RISCV_TESTS_DIR)/isa/rv32ui-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32um-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32ua-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32uc-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32uf-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32ud-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32mi-* $(RISCV_TESTS_BIN_DIR)/
-	@cp $(RISCV_TESTS_DIR)/isa/rv32si-* $(RISCV_TESTS_BIN_DIR)/
-	@touch $@
-	@echo "riscv-tests binaries copied to $(RISCV_TESTS_BIN_DIR)/"
+	@actual=$$(git -C $(RISCV_TESTS_DIR) rev-parse HEAD) && expected=$$(git rev-parse :$(RISCV_TESTS_DIR)) && \
+		test "$$actual" = "$$expected" || \
+		{ printf '%s\n' 'riscv-tests must be at the pinned revision (git submodule update -- tests/riscv-tests).' >&2; exit 1; }
+	$(MAKE) -C $(RISCV_TESTS_DIR)/isa XLEN=32 RISCV_PREFIX="$(CROSS_COMPILE)" \
+		RISCV_GCC_OPTS='-static -mcmodel=medany -fvisibility=hidden -nostdlib -nostartfiles -ffreestanding -fno-builtin -fno-pie -no-pie -march=rv32gc -mabi=ilp32d' \
+		rv32ui rv32um rv32ua rv32uc rv32uf rv32ud rv32mi rv32si
+	@mkdir -p "$(RISCV_TESTS_BIN_DIR)"
+	@for group in rv32ui rv32um rv32ua rv32uc rv32uf rv32ud rv32mi rv32si; do \
+		cp $(RISCV_TESTS_DIR)/isa/$$group-* "$(RISCV_TESTS_BIN_DIR)/" || exit $$?; \
+	done
 
-# Run the full riscv-tests suite.  Automatically fetches and builds the test
-# binaries if they haven't been built yet (or after a clean).
-# Exits non-zero if any test failed.
-riscv-tests: build $(RISCV_TESTS_STAMP)
+riscv-tests: build riscv-tests-build
 	@pass=0; fail=0; fails=""; \
 	for suite in $(RISCV_TEST_SUITES); do \
 		for f in $(RISCV_TESTS_BIN_DIR)/$$suite-*; do \
@@ -170,20 +162,10 @@ riscv-tests: build $(RISCV_TESTS_STAMP)
 	fi; \
 	[ $$fail -eq 0 ]
 
-# Remove built artifacts and copied binaries so the next riscv-tests
-# run rebuilds from scratch.
 riscv-tests-clean:
-	@# Clean the riscv-tests build output (isa/ binaries).
-	@if [ -f $(RISCV_TESTS_DIR)/Makefile ]; then \
-		$(MAKE) -C $(RISCV_TESTS_DIR) clean; \
+	@if [ -f $(RISCV_TESTS_DIR)/isa/Makefile ]; then \
+		$(MAKE) -C $(RISCV_TESTS_DIR)/isa XLEN=32 RISCV_PREFIX="$(CROSS_COMPILE)" clean; \
 	fi
-	@# Remove autoconf / configure artifacts.
-	@rm -f $(RISCV_TESTS_DIR)/Makefile
-	@rm -f $(RISCV_TESTS_DIR)/config.status
-	@rm -f $(RISCV_TESTS_DIR)/config.log
-	@rm -f $(RISCV_TESTS_DIR)/configure
-	@rm -rf $(RISCV_TESTS_DIR)/autom4te.cache
-	@# Remove copied test binaries and sentinel.
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ui-*
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32um-*
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ua-*
@@ -192,7 +174,6 @@ riscv-tests-clean:
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32ud-*
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32mi-*
 	@rm -f $(RISCV_TESTS_BIN_DIR)/rv32si-*
-	@rm -f $(RISCV_TESTS_STAMP)
 	@echo "riscv-tests cleaned"
 
 # =============================================================================
@@ -221,7 +202,7 @@ opensbi-build:
 	@actual=$$(git -C $(OPENSBI_DIR) rev-parse HEAD) && expected=$$(git rev-parse :$(OPENSBI_DIR)) && \
 		test "$$actual" = "$$expected" || \
 		{ printf '%s\n' 'OpenSBI must be at the pinned revision (git submodule update -- tests/opensbi).' >&2; exit 1; }
-	$(MAKE) -C $(OPENSBI_DIR) LLVM=1 \
+	$(MAKE) -C $(OPENSBI_DIR) CROSS_COMPILE="$(CROSS_COMPILE)" \
 		PLATFORM=generic \
 		PLATFORM_RISCV_XLEN=32 \
 		PLATFORM_RISCV_ISA=rv32gc \
@@ -235,7 +216,7 @@ $(OPENSBI_ELF):
 	$(MAKE) opensbi-build
 
 opensbi: release-build $(OPENSBI_ELF) device-tree
-	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR) LLVM=1
+	$(MAKE) -C $(OPENSBI_PAYLOAD_DIR) CROSS_COMPILE="$(CROSS_COMPILE)"
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
 		$(OPENSBI_ELF) \
 		--dtb $(DEVICE_TREE_DTB) \
@@ -254,6 +235,9 @@ opensbi-clean:
 # Linux
 # =============================================================================
 
+busybox-build:
+	CROSS_COMPILE="$(CROSS_COMPILE)" bash tests/initramfs/build.sh
+
 linux-build:
 	@test "$$(uname -s)" = Linux || \
 		{ printf '%s\n' 'linux-build needs a Linux host and a case-sensitive filesystem; use a Linux container or VM.' >&2; exit 1; }
@@ -264,18 +248,18 @@ linux-build:
 		test "$$actual" = "$$expected" || \
 		{ printf '%s\n' 'Linux must be at the pinned revision (git submodule update -- tests/linux).' >&2; exit 1; }
 	@mkdir -p "$(LINUX_BUILD_DIR)"
-	clang --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -fuse-ld=lld -nostdlib -static \
+	$(CROSS_COMPILE)gcc -march=rv32gc -mabi=ilp32d -nostdlib -static -no-pie \
 		-o "$(LINUX_BUILD_DIR)/smoke-init" "$(LINUX_SMOKE_INIT)"
 	@printf '%s\n' 'dir /dev 0755 0 0' 'nod /dev/console 0600 0 0 c 5 1' \
 		'file /init $(LINUX_BUILD_DIR)/smoke-init 0755 0 0' >"$(LINUX_BUILD_DIR)/initramfs.list"
-	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 rv32_defconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" rv32_defconfig
 	$(LINUX_DIR)/scripts/config --file "$(LINUX_BUILD_DIR)/.config" \
 		--disable SMP --disable MODULES --disable NET --disable DRM --disable USB \
 		--disable SOUND --disable BPF_SYSCALL --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
 		--enable BLK_DEV_INITRD --enable BINFMT_ELF --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE \
-		--enable SERIAL_OF_PLATFORM --set-str INITRAMFS_SOURCE "$(LINUX_BUILD_DIR)/initramfs.list" $(LINUX_EXTRA_CONFIG)
-	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 olddefconfig
-	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv LLVM=1 Image
+		--enable SERIAL_OF_PLATFORM --set-str INITRAMFS_SOURCE "$(abspath $(LINUX_INITRAMFS))" $(LINUX_EXTRA_CONFIG)
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" olddefconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(LINUX_BUILD_DIR)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" Image
 	cp "$(LINUX_BUILD_DIR)/arch/riscv/boot/Image" "$(LINUX_IMAGE)"
 
 linux-rootfs-build:
@@ -288,7 +272,7 @@ linux-rootfs-build:
 		test "$$actual" = "$$expected" || \
 		{ printf '%s\n' 'Linux must be at the pinned revision (git submodule update -- tests/linux).' >&2; exit 1; }
 	@mkdir -p "$(abspath $(ROOTFS_BIN_DIR)/build)"
-	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 rv32_defconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" rv32_defconfig
 	$(LINUX_DIR)/scripts/config --file "$(abspath $(ROOTFS_BIN_DIR)/build)/.config" \
 		--disable SMP --disable MODULES --disable NET --disable DRM --disable USB \
 		--disable SOUND --disable BPF_SYSCALL --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
@@ -296,8 +280,8 @@ linux-rootfs-build:
 		--enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable SERIAL_OF_PLATFORM \
 		--enable BLOCK --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_BLK \
 		--enable EXT4_FS --enable DEVTMPFS --enable DEVTMPFS_MOUNT
-	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 olddefconfig
-	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv LLVM=1 Image
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" olddefconfig
+	$(MAKE) -C $(LINUX_DIR) O="$(abspath $(ROOTFS_BIN_DIR)/build)" ARCH=riscv CROSS_COMPILE="$(CROSS_COMPILE)" Image
 	cp "$(abspath $(ROOTFS_BIN_DIR)/build)/arch/riscv/boot/Image" "$(ROOTFS_IMAGE)"
 	$(MAKE) "$(ROOTFS_DTB)" "$(ROOTFS_INIT)"
 
@@ -307,7 +291,7 @@ $(ROOTFS_DTB): $(DEVICE_TREE_DIR)/rootfs.dts $(DEVICE_TREE_DIR)/storage.dts $(DE
 
 $(ROOTFS_INIT): tests/initramfs/rootfs-init.S
 	@mkdir -p "$(ROOTFS_BIN_DIR)"
-	clang --target=riscv32-linux-gnu -march=rv32gc -mabi=ilp32d -fuse-ld=lld -nostdlib -static -o "$@" "$<"
+	$(CROSS_COMPILE)gcc -march=rv32gc -mabi=ilp32d -nostdlib -static -no-pie -o "$@" "$<"
 
 rootfs-disk: $(ROOTFS_INIT)
 	@mkdir -p "$$(dirname "$(ROOTFS_DISK)")"

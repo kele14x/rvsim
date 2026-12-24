@@ -1,23 +1,9 @@
 #!/bin/bash
-#
-# Build a BusyBox-based initramfs for rvsim.
-# Run this on a Linux machine with riscv32-unknown-linux-gnu-gcc installed.
-#
-# Usage:
-#   cd tests/initramfs && ./build.sh
-#
-# Prerequisites:
-#   - riscv32-unknown-linux-gnu- toolchain
-#   - BusyBox submodule initialized (tests/busybox)
-#   - Linux kernel source at tests/linux (for gen_init_cpio)
-#
-# Output:
-#   tests/initramfs-bin/initramfs.cpio
 
 set -euo pipefail
 
 CROSS_COMPILE="${CROSS_COMPILE:-riscv32-unknown-linux-gnu-}"
-
+HOSTCC="${HOSTCC:-cc}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUSYBOX_SRC="$REPO_ROOT/tests/busybox"
@@ -25,32 +11,31 @@ BUILD_DIR="$SCRIPT_DIR/_build"
 OUTPUT_DIR="$REPO_ROOT/tests/initramfs-bin"
 LINUX_DIR="$REPO_ROOT/tests/linux"
 
-echo "=== BusyBox initramfs builder for rvsim ==="
-echo "Cross compiler:  $CROSS_COMPILE"
-echo ""
-
-# Check prerequisites
-if ! command -v "${CROSS_COMPILE}gcc" &>/dev/null; then
-    echo "ERROR: ${CROSS_COMPILE}gcc not found in PATH"
-    echo "Install a riscv32 toolchain or set CROSS_COMPILE=..."
+if [ "$(uname -s)" != Linux ]; then
+    printf '%s\n' 'busybox-build needs a Linux host; use a Linux container or VM.' >&2
+    exit 1
+fi
+if ! command -v "${CROSS_COMPILE}gcc" >/dev/null; then
+    printf 'Missing %sgcc; install the official RV32 GNU Linux/glibc toolchain.\n' "$CROSS_COMPILE" >&2
     exit 1
 fi
 
-if [ ! -f "$BUSYBOX_SRC/Makefile" ]; then
-    echo "ERROR: BusyBox submodule not initialized at $BUSYBOX_SRC"
-    echo "Run: git submodule update --init tests/busybox"
-    exit 1
-fi
+for source in tests/busybox tests/linux; do
+    if [ ! -f "$REPO_ROOT/$source/Makefile" ]; then
+        git -C "$REPO_ROOT" submodule update --init --depth 1 -- "$source"
+    fi
+    actual="$(git -C "$REPO_ROOT/$source" rev-parse HEAD)"
+    expected="$(git -C "$REPO_ROOT" rev-parse ":$source")"
+    if [ "$actual" != "$expected" ]; then
+        printf '%s must be at the pinned revision (git submodule update -- %s).\n' "$source" "$source" >&2
+        exit 1
+    fi
+done
 
-# Step 1: Configure BusyBox (out-of-tree build)
-echo "--- Configuring BusyBox ---"
-if [ -f "$BUSYBOX_SRC/include/autoconf.h" ]; then
-    make -C "$BUSYBOX_SRC" mrproper >/dev/null 2>&1
-fi
-mkdir -p "$BUILD_DIR"
-yes "" | make -C "$BUSYBOX_SRC" O="$BUILD_DIR" ARCH=riscv CROSS_COMPILE="$CROSS_COMPILE" defconfig >/dev/null 2>&1 || true
-
-# Apply our overrides via sed (flip existing =y to disabled, enable disabled)
+mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
+make_args=(-C "$BUSYBOX_SRC" O="$BUILD_DIR" ARCH=riscv CROSS_COMPILE="$CROSS_COMPILE"
+    EXTRA_CFLAGS="-march=rv32gc -mabi=ilp32d" EXTRA_LDFLAGS="-march=rv32gc -mabi=ilp32d")
+make "${make_args[@]}" defconfig
 sed -i \
     -e 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' \
     -e 's/^# CONFIG_FEATURE_PREFER_APPLETS is not set$/CONFIG_FEATURE_PREFER_APPLETS=y/' \
@@ -77,63 +62,15 @@ sed -i \
     -e 's/^CONFIG_DEPMOD=y$/# CONFIG_DEPMOD is not set/' \
     -e 's/^CONFIG_FEATURE_2_4_MODULES=y$/# CONFIG_FEATURE_2_4_MODULES is not set/' \
     "$BUILD_DIR/.config"
-yes "" | make -C "$BUILD_DIR" ARCH=riscv CROSS_COMPILE="$CROSS_COMPILE" oldconfig >/dev/null 2>&1 || true
+make "${make_args[@]}" oldconfig < <(yes '')
+make "${make_args[@]}" -j"$(nproc)"
+"${CROSS_COMPILE}readelf" -h "$BUILD_DIR/busybox"
 
-# Step 2: Build
-echo "--- Building BusyBox (this may take a few minutes) ---"
-make -C "$BUILD_DIR" ARCH=riscv CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" 2>&1 | tail -1
-
-# Verify the binary
-BUSYBOX_BIN="$BUILD_DIR/busybox"
-if [ ! -f "$BUSYBOX_BIN" ]; then
-    echo "ERROR: BusyBox build failed — no busybox binary produced"
-    exit 1
-fi
-echo "Built: $(file "$BUSYBOX_BIN" | cut -d: -f2)"
-
-# Step 3: Copy binary to initramfs source directory
-cp "$BUSYBOX_BIN" "$SCRIPT_DIR/busybox"
-
-# Step 4: Build cpio archive
-echo "--- Building initramfs cpio ---"
-mkdir -p "$OUTPUT_DIR"
-
-GEN_INIT_CPIO="$LINUX_DIR/usr/gen_init_cpio"
-if [ -x "$GEN_INIT_CPIO" ]; then
-    echo "Using gen_init_cpio from kernel tree"
-    cd "$SCRIPT_DIR"
-    "$GEN_INIT_CPIO" initramfs_list.txt > "$OUTPUT_DIR/initramfs.cpio"
-else
-    echo "gen_init_cpio not found at $GEN_INIT_CPIO"
-    echo "Building it from the kernel source..."
-    if [ -f "$LINUX_DIR/usr/gen_init_cpio.c" ]; then
-        gcc -o "$GEN_INIT_CPIO" "$LINUX_DIR/usr/gen_init_cpio.c"
-        cd "$SCRIPT_DIR"
-        "$GEN_INIT_CPIO" initramfs_list.txt > "$OUTPUT_DIR/initramfs.cpio"
-    else
-        echo "ERROR: Linux source tree not found at $LINUX_DIR"
-        echo "Initialize the submodule: git submodule update --init tests/linux"
-        echo ""
-        echo "Alternatively, build the cpio manually:"
-        echo "  cd tests/linux && make usr/gen_init_cpio"
-        echo "  usr/gen_init_cpio ../initramfs/initramfs_list.txt > ../initramfs-bin/initramfs.cpio"
-        exit 1
-    fi
-fi
-
-# Clean up the busybox binary from source dir (it's in the cpio now)
-rm -f "$SCRIPT_DIR/busybox"
-
-CPIO_SIZE=$(du -h "$OUTPUT_DIR/initramfs.cpio" | cut -f1)
-echo ""
-echo "=== Done ==="
-echo "Output: $OUTPUT_DIR/initramfs.cpio ($CPIO_SIZE)"
-echo ""
-echo "Next steps:"
-echo "  1. Embed in kernel:"
-echo "     cd tests/linux"
-echo "     ./scripts/config --set-str CONFIG_INITRAMFS_SOURCE \"$OUTPUT_DIR/initramfs.cpio\""
-echo "     make ARCH=riscv CROSS_COMPILE=riscv64-unknown-linux-gnu- -j\$(nproc)"
-echo "     cp arch/riscv/boot/Image ../linux-bin/Image"
-echo "  2. Boot with rvsim:"
-echo "     cargo run --release -- tests/opensbi-bin/fw_jump.elf --dtb tests/device-tree-bin/rvsim.dtb --kernel tests/linux-bin/Image"
+"$HOSTCC" -O2 -o "$BUILD_DIR/gen_init_cpio" "$LINUX_DIR/usr/gen_init_cpio.c"
+sed \
+    -e "s@^file /bin/busybox .*@file /bin/busybox $BUILD_DIR/busybox 0755 0 0@" \
+    -e "s@^file /init .*@file /init $SCRIPT_DIR/init.sh 0755 0 0@" \
+    "$SCRIPT_DIR/initramfs_list.txt" > "$BUILD_DIR/initramfs.list"
+"$BUILD_DIR/gen_init_cpio" "$BUILD_DIR/initramfs.list" > "$OUTPUT_DIR/initramfs.cpio"
+printf 'Built %s\n' "$OUTPUT_DIR/initramfs.cpio"
+printf '%s\n' 'Next: make linux-build LINUX_INITRAMFS=tests/initramfs-bin/initramfs.cpio && make linux'

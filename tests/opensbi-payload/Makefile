@@ -1,13 +1,8 @@
 # Build the OpenSBI "hello world" payload.
 #
-ifeq ($(LLVM),1)
-CC      := clang --target=riscv32-linux-gnu -fuse-ld=lld
-OBJCOPY := llvm-objcopy
-else
 CROSS_COMPILE ?= riscv32-unknown-linux-gnu-
 CC      := $(CROSS_COMPILE)gcc
 OBJCOPY := $(CROSS_COMPILE)objcopy
-endif
 
 CFLAGS  := -march=rv32gc -mabi=ilp32d -nostdlib -fno-builtin -Wall
 LDFLAGS := -nostdlib -static -T payload.ld
