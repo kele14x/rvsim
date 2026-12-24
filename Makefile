@@ -46,7 +46,9 @@ LINUX_EXTRA_CONFIG   ?=
 STORAGE_BIN_DIR      ?= tests/linux-bin/storage
 STORAGE_IMAGE        := $(STORAGE_BIN_DIR)/Image
 STORAGE_DTB          := $(DEVICE_TREE_BIN_DIR)/storage.dtb
-STORAGE_DISK         ?= $(STORAGE_BIN_DIR)/disk.raw
+STORAGE_DISK         ?= $(STORAGE_BIN_DIR)/ext4.raw
+MKE2FS               ?= mke2fs
+DEBUGFS              ?= debugfs
 STORAGE_SMOKE_ARTIFACTS ?=
 STORAGE_SMOKE_TIMEOUT ?= 120
 STORAGE_SMOKE_LOG     ?= target/storage-smoke.log
@@ -79,8 +81,8 @@ help:
 	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with LLVM (Linux host)"
 	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
 	@echo "  linux-storage-build Build a separate Linux kernel for read-only storage verification"
-	@echo "  storage-disk       Generate the known-byte raw disk fixture"
-	@echo "  storage-smoke      Verify Linux reads known bytes from /dev/vda"
+	@echo "  storage-disk       Generate the ext4 disk fixture containing hello.txt"
+	@echo "  storage-smoke      Verify read-only ext4 mount, file contents, and image integrity"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -263,7 +265,7 @@ linux-build:
 linux-storage-build:
 	$(MAKE) linux-build LINUX_BIN_DIR="$(STORAGE_BIN_DIR)" \
 		LINUX_SMOKE_INIT=tests/initramfs/storage-init.S \
-		LINUX_EXTRA_CONFIG='--enable BLOCK --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_BLK --enable DEVTMPFS'
+		LINUX_EXTRA_CONFIG='--enable BLOCK --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_BLK --enable DEVTMPFS --enable EXT4_FS'
 	$(MAKE) "$(STORAGE_DTB)"
 
 $(STORAGE_DTB): $(DEVICE_TREE_DIR)/storage.dts $(DEVICE_TREE_DIR)/rvsim.dts
@@ -273,19 +275,34 @@ $(STORAGE_DTB): $(DEVICE_TREE_DIR)/storage.dts $(DEVICE_TREE_DIR)/rvsim.dts
 storage-disk:
 	@mkdir -p "$$(dirname "$(STORAGE_DISK)")"
 	@test ! -e "$(STORAGE_DISK)" || { printf '%s\n' 'Refusing to overwrite an existing disk image.' >&2; exit 1; }
-	python3 -I -c 'import sys; from pathlib import Path; p = Path(sys.argv[1]); p.open("xb").write(bytes(((i * 37 + 11) ^ (i >> 9)) & 255 for i in range(16384)))' "$(STORAGE_DISK)"
+	python3 -I tests/initramfs/storage-disk.py create "$(STORAGE_DISK)" --mke2fs "$(MKE2FS)" --debugfs "$(DEBUGFS)"
 
 storage-smoke:
+	@test ! "$(STORAGE_DISK)" -ef "$(STORAGE_SMOKE_LOG)" || { printf '%s\n' 'Refusing to use the backing image as the serial log.' >&2; exit 1; }
 	@mkdir -p "$$(dirname "$(STORAGE_SMOKE_LOG)")"
 	@result=0; \
+	before=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>"$(STORAGE_SMOKE_LOG)") || { \
+		cat "$(STORAGE_SMOKE_LOG)"; printf 'Serial log: %s\n' "$(STORAGE_SMOKE_LOG)"; exit 1; }; \
 	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
 		"$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
 		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/storage.dtb,$(STORAGE_DTB))" \
 		--kernel "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/Image,$(STORAGE_IMAGE))" \
 		--disk "$(STORAGE_DISK)" --storage-smoke "$(STORAGE_SMOKE_TIMEOUT)" \
 		</dev/null >"$(STORAGE_SMOKE_LOG)" 2>&1 || result=$$?; \
+	if after=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>>"$(STORAGE_SMOKE_LOG)"); then \
+		if [ "$$before" = "$$after" ]; then \
+			printf 'PASS: backing image SHA-256 unchanged: %s\n' "$$after" >>"$(STORAGE_SMOKE_LOG)"; \
+		else \
+			printf 'FAIL: backing image SHA-256 changed\n' >>"$(STORAGE_SMOKE_LOG)"; result=1; \
+		fi; \
+	else \
+		printf 'FAIL: backing image SHA-256 unavailable\n' >>"$(STORAGE_SMOKE_LOG)"; result=1; \
+	fi; \
 	if [ "$$result" -eq 0 ]; then \
 		grep '^PASS: Linux /dev/vda verification reached ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
+	fi; \
+	if [ "$$result" -eq 0 ]; then \
+		grep '^PASS: backing image SHA-256 unchanged: ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
 	else \
 		tail -n 15 "$(STORAGE_SMOKE_LOG)"; \
 	fi; \

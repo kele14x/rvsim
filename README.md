@@ -348,28 +348,50 @@ macOS), without replacing the boot-smoke kernel:
 make -j"$(nproc)" linux-storage-build
 ```
 
-This writes `tests/linux-bin/storage/Image` and
-`tests/device-tree-bin/storage.dtb`. Copy these and `fw_jump.elf` back to the
-simulator host if using a separate builder. On the host:
+This writes `tests/linux-bin/storage/Image` with ext4 and virtio-blk built in,
+and `tests/device-tree-bin/storage.dtb`. On the Linux image builder:
 
 ```bash
+sudo apt install e2fsprogs
 make storage-disk
-make storage-smoke
-# Or use a directory containing Image, storage.dtb, and fw_jump.elf:
-make storage-smoke STORAGE_SMOKE_ARTIFACTS=/path/to/storage-artifacts
 ```
 
-The fixture is a 16 KiB raw image at `tests/linux-bin/storage/disk.raw`;
-`storage-disk` refuses to overwrite an existing image. The storage `/init`
-mounts devtmpfs, reads and checks all 4096 bytes from `/dev/vda` against a
-sector-dependent pattern, and verifies the device's read-only status with
-`BLKROGET`. Only then does it print `RVSIM_STORAGE_OK`. The test reports steps and
-wall time and saves `target/storage-smoke.log` on success or failure. Override
+The fixture is a 16 MiB raw ext4 filesystem at
+`tests/linux-bin/storage/ext4.raw`, containing `hello.txt` with exactly
+`Hello from /dev/vda!` followed by a newline. It has no partition table: Linux
+mounts the whole `/dev/vda` device. The builder fixes the filesystem UUID, hash
+seed, timestamps, and ownership; repeated builds in the same e2fsprogs
+environment produce identical images. `storage-disk` refuses to overwrite an existing image,
+and the older patterned `disk.raw` is left untouched. Override `MKE2FS` and
+`DEBUGFS` to select the e2fsprogs executables.
+
+If using a separate builder, copy `Image`, `storage.dtb`, `fw_jump.elf`, and
+`ext4.raw` back to the simulator host. Running prebuilt artifacts needs Python 3,
+but not e2fsprogs:
+
+```bash
+make storage-smoke
+# Or use a directory containing Image, storage.dtb, and fw_jump.elf:
+make storage-smoke STORAGE_SMOKE_ARTIFACTS=/path/to/storage-artifacts \
+    STORAGE_DISK=/path/to/storage-artifacts/ext4.raw
+```
+
+The single storage `/init` in `tests/initramfs/storage-init.S` mounts devtmpfs,
+checks `BLKROGET`, mounts `/dev/vda` read-only at `/mnt`, and reads
+`/mnt/hello.txt` to EOF. It checks the exact length and contents before printing
+the text and `RVSIM_STORAGE_OK`. The target also checks the backing image's
+SHA-256 before and after execution, including failed runs; any change fails the
+test. It reports steps and wall time and saves the serial output and checksum
+result to `target/storage-smoke.log` on success or failure. Override
 `STORAGE_DISK`, `STORAGE_SMOKE_TIMEOUT` (default 120 seconds), and
-`STORAGE_SMOKE_LOG` as needed. A custom disk must contain the same pattern to
-pass this fixture. `RVSIM_STORAGE_FAIL stage=N` fails immediately: stages 1–5
-identify devtmpfs mount, device open, read, byte comparison, and read-only
-status checks respectively.
+`STORAGE_SMOKE_LOG` as needed.
+
+`RVSIM_STORAGE_FAIL stage=N` fails immediately: stages 1–7 identify devtmpfs
+mount, device open/read-only status, mount-directory creation, ext4 mount, file
+open, file read/length, and byte comparison respectively. A missing `hello.txt`
+fails at stage 5, wrong contents at stage 7, and a non-ext4 image at stage 4.
+A longer or shorter file fails at stage 6. A short timeout fails with `TIMEOUT`
+and retains the partial serial log.
 
 For interactive guests with a virtio-enabled kernel and the storage DTB,
 attach any nonempty, 512-byte-aligned raw image with `--disk /path/to/disk.raw`.

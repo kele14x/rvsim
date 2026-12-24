@@ -368,46 +368,117 @@ fn storage_make_target_saves_logs_and_fixture_does_not_overwrite_images() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = directory.write(
         "fake-cargo",
-        b"#!/bin/sh\nprintf '%s\\n' \"$TEST_RESULT\"\nexit \"$TEST_STATUS\"\n",
+        b"#!/bin/sh\nprintf '%s\\n' \"$TEST_RESULT\"\nif [ \"$TEST_MUTATE\" = 1 ]; then printf x >>\"$TEST_DISK\"; fi\nexit \"$TEST_STATUS\"\n",
     );
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let disk = directory.write("fixture.raw", &[0; 512]);
     let log = directory.0.join("serial.log");
-    for (result, status) in [
+    for (result, status, mutate, success) in [
         (
             "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
             "0",
+            "0",
+            true,
         ),
-        ("TIMEOUT: fixture", "1"),
+        ("TIMEOUT: fixture", "1", "0", false),
+        ("RVSIM_STORAGE_FAIL stage=5", "1", "0", false),
+        ("RVSIM_STORAGE_FAIL stage=7", "1", "0", false),
+        ("wrong success marker", "0", "0", false),
+        (
+            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
+            "0",
+            "1",
+            false,
+        ),
+        ("TIMEOUT: fixture", "1", "1", false),
     ] {
         let output = Command::new("make")
             .current_dir(&root)
             .arg("storage-smoke")
             .arg(format!("CARGO={}", cargo.display()))
             .arg(format!("STORAGE_SMOKE_LOG={}", log.display()))
+            .arg(format!("STORAGE_DISK={}", disk.display()))
             .env("TEST_RESULT", result)
             .env("TEST_STATUS", status)
+            .env("TEST_MUTATE", mutate)
+            .env("TEST_DISK", &disk)
             .output()
             .unwrap();
-        assert_eq!(output.status.success(), status == "0");
-        assert_eq!(fs::read_to_string(&log).unwrap(), format!("{result}\n"));
+        assert_eq!(output.status.success(), success, "{output:?}");
+        let saved = fs::read_to_string(&log).unwrap();
+        assert!(saved.starts_with(&format!("{result}\n")));
+        assert!(saved.contains(if mutate == "1" {
+            "FAIL: backing image SHA-256 changed"
+        } else {
+            "PASS: backing image SHA-256 unchanged: "
+        }));
     }
-    let disk = directory.0.join("fixture.raw");
-    let generate = || {
+    let output = Command::new("make")
+        .current_dir(&root)
+        .arg("storage-smoke")
+        .arg(format!("CARGO={}", cargo.display()))
+        .arg(format!(
+            "STORAGE_DISK={}",
+            directory.0.join("missing.raw").display()
+        ))
+        .arg(format!("STORAGE_SMOKE_LOG={}", log.display()))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(fs::read_to_string(&log)
+        .unwrap()
+        .contains("disk image must be a regular file"));
+    let bytes = fs::read(&disk).unwrap();
+    let alias = directory.0.join("image-alias.log");
+    fs::hard_link(&disk, &alias).unwrap();
+    for alias in [&disk, &alias] {
+        let output = Command::new("make")
+            .current_dir(&root)
+            .arg("storage-smoke")
+            .arg(format!("CARGO={}", cargo.display()))
+            .arg(format!("STORAGE_DISK={}", disk.display()))
+            .arg(format!("STORAGE_SMOKE_LOG={}", alias.display()))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("Refusing to use the backing image as the serial log"));
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+    }
+
+    let disk = directory.0.join("ext4.raw");
+    let tools = directory.write(
+        "fake-e2fsprogs",
+        b"#!/bin/sh\nprintf '%s\\n' \"$E2FSPROGS_FAKE_TIME\" \"$@\" >>\"$TEST_TOOL_LOG\"\nexit \"${TEST_TOOL_STATUS:-0}\"\n",
+    );
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o700)).unwrap();
+    let tool_log = directory.0.join("tools.log");
+    let generate = |status| {
         Command::new("make")
             .current_dir(&root)
             .arg("storage-disk")
             .arg(format!("STORAGE_DISK={}", disk.display()))
+            .arg(format!("MKE2FS={}", tools.display()))
+            .arg(format!("DEBUGFS={}", tools.display()))
+            .env("TEST_TOOL_LOG", &tool_log)
+            .env("TEST_TOOL_STATUS", status)
             .output()
             .unwrap()
     };
-    assert!(generate().status.success());
+    assert!(!generate("1").status.success());
+    assert!(!disk.exists());
+    let generated = generate("0");
+    assert!(generated.status.success(), "{generated:?}");
     let bytes = fs::read(&disk).unwrap();
-    assert_eq!(bytes.len(), 16384);
-    for (index, &byte) in bytes.iter().enumerate() {
-        assert_eq!(byte, ((index * 37 + 11) ^ (index >> 9)) as u8);
-    }
-    assert!(!generate().status.success());
+    assert_eq!(bytes.len(), 16 * 1024 * 1024);
+    let calls = fs::read_to_string(&tool_log).unwrap();
+    assert!(calls.contains("1700000000\n-q\n-t\next4\n"));
+    assert!(calls.contains("hash_seed=7adeb7d0-6ba8-4f5b-83d6-bebd1649986d"));
+    assert!(calls.contains("set_inode_field /hello.txt uid 0"));
+    let before = calls;
+    assert!(!generate("0").status.success());
     assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(&tool_log).unwrap(), before);
 }
 
 fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {

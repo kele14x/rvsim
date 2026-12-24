@@ -1,0 +1,54 @@
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("operation", choices=["create", "sha256"])
+parser.add_argument("image", type=Path)
+parser.add_argument("--mke2fs", default="mke2fs")
+parser.add_argument("--debugfs", default="debugfs")
+args = parser.parse_args()
+
+if args.operation == "sha256":
+    if not args.image.is_file():
+        parser.error("disk image must be a regular file")
+    digest = hashlib.sha256()
+    with args.image.open("rb") as image:
+        for chunk in iter(lambda: image.read(1024 * 1024), b""):
+            digest.update(chunk)
+    print(digest.hexdigest())
+else:
+    for tool in [args.mke2fs, args.debugfs]:
+        if shutil.which(tool) is None:
+            parser.error(f"{tool} not found; install e2fsprogs on the image builder")
+    with args.image.open("xb") as image:
+        image.truncate(16 * 1024 * 1024)
+    try:
+        with tempfile.TemporaryDirectory(prefix="rvsim-storage-") as directory:
+            root = Path(directory)
+            text = root / "hello.txt"
+            text.write_bytes(b"Hello from /dev/vda!\n")
+            text.chmod(0o644)
+            root.chmod(0o755)
+            for path in [text, root]:
+                os.utime(path, (1700000000, 1700000000))
+            env = {**os.environ, "E2FSPROGS_FAKE_TIME": "1700000000"}
+            subprocess.run([
+                args.mke2fs, "-q", "-t", "ext4", "-b", "1024", "-I", "256", "-N", "4096",
+                "-m", "0", "-U", "7adeb7d0-6ba8-4f5b-83d6-bebd1649986d", "-L", "rvsim-storage",
+                "-O", "none,has_journal,extent,filetype,dir_index,sparse_super,large_file,extra_isize,metadata_csum",
+                "-E", "root_owner=0:0,hash_seed=7adeb7d0-6ba8-4f5b-83d6-bebd1649986d,lazy_itable_init=0,lazy_journal_init=0",
+                "-d", str(root), str(args.image),
+            ], check=True, env=env)
+            for field, value in [("uid", "0"), ("gid", "0"), ("atime", "1700000000"),
+                                 ("mtime", "1700000000"), ("ctime", "1700000000"), ("crtime", "1700000000")]:
+                subprocess.run([args.debugfs, "-w", "-R", f"set_inode_field /hello.txt {field} {value}",
+                                str(args.image)], check=True, env=env)
+    except BaseException:
+        args.image.unlink()
+        raise
