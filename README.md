@@ -462,6 +462,38 @@ A missing or non-executable `/sbin/init`, or an invalid filesystem, cannot
 reach the marker and fails by timeout; the kernel diagnostics remain in the
 log. The existing boot and storage smoke fixtures remain separate.
 
+### BusyBox disk-root interactive shell
+
+Reuse the disk-root kernel and DTB with a separate BusyBox image. On the Linux
+builder with the GNU toolchain and e2fsprogs installed:
+
+```bash
+make -j"$(nproc)" linux-rootfs-build
+make busybox-rootfs-disk
+```
+
+The second target builds static RV32 BusyBox with init enabled and creates
+`tests/linux-bin/busybox/busybox.raw`, without replacing any smoke-test image.
+BusyBox runs as `/sbin/init`, mounts `/proc`, `/sys`, and writable tmpfs at
+`/tmp` and `/run`, then starts a login shell on `/dev/ttyS0`. Exiting the shell
+respawns it. The ext4 root and virtio disk stay read-only.
+
+On the simulator host:
+
+```bash
+make busybox-rootfs
+# Or use a directory containing GNU-built Image, rootfs.dtb, and fw_jump.elf:
+make busybox-rootfs BUSYBOX_ROOTFS_ARTIFACTS=/path/to/busybox-artifacts \
+    BUSYBOX_ROOTFS_DISK=/path/to/busybox-artifacts/busybox.raw
+```
+
+At the `rvsim#` prompt, try `ls /`, `cat /hello.txt`, and
+`echo hello >/tmp/note`. Writing to `/` is rejected; Ctrl-C stops the simulator
+and restores the host terminal. Prebuilt images need no guest build tools.
+Override `BUSYBOX_ROOTFS_DIR`, `BUSYBOX_ROOTFS_BINARY`, or
+`BUSYBOX_ROOTFS_DISK` to select separate build outputs; image creation refuses
+to overwrite an existing file. The existing smoke-test targets are unchanged.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |

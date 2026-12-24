@@ -10,6 +10,16 @@ BUSYBOX_SRC="$REPO_ROOT/tests/busybox"
 BUILD_DIR="$SCRIPT_DIR/_build"
 OUTPUT_DIR="$REPO_ROOT/tests/initramfs-bin"
 LINUX_DIR="$REPO_ROOT/tests/linux"
+MODE="${1:-initramfs}"
+case "$MODE" in
+    initramfs) sources=(tests/busybox tests/linux) ;;
+    rootfs)
+        OUTPUT_DIR="${BUSYBOX_ROOTFS_DIR:-$REPO_ROOT/tests/linux-bin/busybox}"
+        BUILD_DIR="$OUTPUT_DIR/build"
+        sources=(tests/busybox)
+        ;;
+    *) printf 'Unknown BusyBox build mode: %s\n' "$MODE" >&2; exit 1 ;;
+esac
 
 if [ "$(uname -s)" != Linux ]; then
     printf '%s\n' 'busybox-build needs a Linux host; use a Linux container or VM.' >&2
@@ -20,7 +30,7 @@ if ! command -v "${CROSS_COMPILE}gcc" >/dev/null; then
     exit 1
 fi
 
-for source in tests/busybox tests/linux; do
+for source in "${sources[@]}"; do
     if [ ! -f "$REPO_ROOT/$source/Makefile" ]; then
         git -C "$REPO_ROOT" submodule update --init --depth 1 -- "$source"
     fi
@@ -51,9 +61,6 @@ sed -i \
     -e 's/^CONFIG_NETSTAT=y$/# CONFIG_NETSTAT is not set/' \
     -e 's/^CONFIG_FEATURE_IPV6=y$/# CONFIG_FEATURE_IPV6 is not set/' \
     -e 's/^CONFIG_FEATURE_IFUPDOWN_IP=y$/# CONFIG_FEATURE_IFUPDOWN_IP is not set/' \
-    -e 's/^CONFIG_INIT=y$/# CONFIG_INIT is not set/' \
-    -e 's/^CONFIG_LINUXRC=y$/# CONFIG_LINUXRC is not set/' \
-    -e 's/^CONFIG_FEATURE_USE_INITTAB=y$/# CONFIG_FEATURE_USE_INITTAB is not set/' \
     -e 's/^CONFIG_MODPROBE=y$/# CONFIG_MODPROBE is not set/' \
     -e 's/^CONFIG_RMMOD=y$/# CONFIG_RMMOD is not set/' \
     -e 's/^CONFIG_INSMOD=y$/# CONFIG_INSMOD is not set/' \
@@ -62,9 +69,22 @@ sed -i \
     -e 's/^CONFIG_DEPMOD=y$/# CONFIG_DEPMOD is not set/' \
     -e 's/^CONFIG_FEATURE_2_4_MODULES=y$/# CONFIG_FEATURE_2_4_MODULES is not set/' \
     "$BUILD_DIR/.config"
+if [ "$MODE" = initramfs ]; then
+    sed -i \
+        -e 's/^CONFIG_INIT=y$/# CONFIG_INIT is not set/' \
+        -e 's/^CONFIG_LINUXRC=y$/# CONFIG_LINUXRC is not set/' \
+        -e 's/^CONFIG_FEATURE_USE_INITTAB=y$/# CONFIG_FEATURE_USE_INITTAB is not set/' \
+        "$BUILD_DIR/.config"
+fi
 make "${make_args[@]}" oldconfig < <(yes '')
 make "${make_args[@]}" -j"$(nproc)"
 "${CROSS_COMPILE}readelf" -h "$BUILD_DIR/busybox"
+
+if [ "$MODE" = rootfs ]; then
+    cp "$BUILD_DIR/busybox" "$OUTPUT_DIR/busybox"
+    printf 'Built %s\n' "$OUTPUT_DIR/busybox"
+    exit 0
+fi
 
 "$HOSTCC" -O2 -o "$BUILD_DIR/gen_init_cpio" "$LINUX_DIR/usr/gen_init_cpio.c"
 sed \

@@ -584,6 +584,124 @@ if '-d' in sys.argv:
 }
 
 #[test]
+fn busybox_disk_builder_populates_read_only_userspace_without_overwriting_images() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let busybox = directory.write("busybox", b"test static BusyBox executable");
+    let tools = directory.write(
+        "fake-e2fsprogs",
+        br#"#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+with open(os.environ['TEST_TOOL_LOG'], 'a') as log:
+    log.write('\n'.join(sys.argv[1:]) + '\n')
+if '-d' in sys.argv:
+    root = Path(sys.argv[sys.argv.index('-d') + 1])
+    assert (root / 'bin/busybox').read_bytes() == Path(os.environ['TEST_BUSYBOX']).read_bytes()
+    assert (root / 'bin/busybox').stat().st_mode & 0o777 == 0o755
+    assert os.readlink(root / 'sbin/init') == '../bin/busybox'
+    for name in ['sh', 'mount', 'ls', 'cat', 'touch', 'blockdev']:
+        assert os.readlink(root / 'bin' / name) == 'busybox'
+    assert 'ttyS0::respawn:-/bin/sh' in (root / 'etc/inittab').read_text()
+    startup = root / 'etc/init.d/rcS'
+    assert startup.stat().st_mode & 0o777 == 0o755
+    assert 'mount -t proc' in startup.read_text()
+    assert 'mount -t sysfs' in startup.read_text()
+    assert 'mode=1777 tmpfs /tmp' in startup.read_text()
+    assert 'mode=0755 tmpfs /run' in startup.read_text()
+    assert 'remount' not in startup.read_text()
+    assert 'rvsim# ' in (root / 'etc/profile').read_text()
+    assert (root / 'hello.txt').read_bytes() == b'Hello from /dev/vda!\n'
+    assert (root / 'tmp').stat().st_mode & 0o7777 == 0o1777
+    for path in root.rglob('*'):
+        assert path.lstat().st_mtime == 1700000000
+"#,
+    );
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o700)).unwrap();
+    let disk = directory.0.join("busybox.raw");
+    let tool_log = directory.0.join("tools.log");
+    let generate = || {
+        Command::new("make")
+            .current_dir(&root)
+            .arg("busybox-rootfs-disk")
+            .arg(format!("BUSYBOX_ROOTFS_BINARY={}", busybox.display()))
+            .arg(format!("BUSYBOX_ROOTFS_DISK={}", disk.display()))
+            .arg(format!("MKE2FS={}", tools.display()))
+            .arg(format!("DEBUGFS={}", tools.display()))
+            .env("TEST_BUSYBOX", &busybox)
+            .env("TEST_TOOL_LOG", &tool_log)
+            .output()
+            .unwrap()
+    };
+    let output = generate();
+    assert!(output.status.success(), "{output:?}");
+    let bytes = fs::read(&disk).unwrap();
+    assert_eq!(bytes.len(), 16 * 1024 * 1024);
+    let calls = fs::read_to_string(&tool_log).unwrap();
+    assert!(calls.contains("set_inode_field /sbin/init uid 0"));
+    assert!(calls.contains("set_inode_field /etc/init.d/rcS crtime 1700000000"));
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&disk).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(&tool_log).unwrap(), calls);
+    for arguments in [
+        vec!["--busybox", "missing-busybox"],
+        vec!["--busybox", "missing-busybox", "--init", "missing-init"],
+    ] {
+        let missing_disk = directory.0.join("missing-busybox.raw");
+        let output = Command::new("python3")
+            .current_dir(&root)
+            .args(["-I", "tests/initramfs/storage-disk.py", "create"])
+            .arg(&missing_disk)
+            .args(arguments)
+            .arg("--mke2fs")
+            .arg(&tools)
+            .arg("--debugfs")
+            .arg(&tools)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!missing_disk.exists());
+    }
+}
+
+#[test]
+fn busybox_make_target_selects_interactive_disk_root_without_smoke_options() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = directory.write(
+        "fake-cargo",
+        b"#!/bin/sh\nprintf '%s\\n' \"$@\" >>\"$TEST_ARGS\"\n",
+    );
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let disk = directory.write("busybox.raw", &[0; 512]);
+    let args_file = directory.0.join("args.txt");
+    let output = Command::new("make")
+        .current_dir(&root)
+        .arg("busybox-rootfs")
+        .arg(format!("CARGO={}", cargo.display()))
+        .arg(format!(
+            "BUSYBOX_ROOTFS_ARTIFACTS={}",
+            directory.0.display()
+        ))
+        .arg(format!("BUSYBOX_ROOTFS_DISK={}", disk.display()))
+        .env("TEST_ARGS", &args_file)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(!args.contains("--rootfs-smoke"));
+    assert!(!args.contains("--storage-smoke"));
+    assert!(!args.contains("--linux-smoke"));
+    assert!(args.contains("\n--max-cycles\n18446744073709551615\n"));
+    assert!(args.contains(&disk.display().to_string()));
+    for name in ["fw_jump.elf", "rootfs.dtb", "Image"] {
+        assert!(args.contains(&directory.0.join(name).display().to_string()));
+    }
+    assert_eq!(fs::read(&disk).unwrap(), [0; 512]);
+}
+
+#[test]
 fn storage_make_target_saves_logs_and_fixture_does_not_overwrite_images() {
     let directory = TestDirectory::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

@@ -63,6 +63,10 @@ ROOTFS_DISK           ?= $(ROOTFS_BIN_DIR)/rootfs.raw
 ROOTFS_SMOKE_ARTIFACTS ?=
 ROOTFS_SMOKE_TIMEOUT  ?= 120
 ROOTFS_SMOKE_LOG      ?= target/rootfs-smoke.log
+BUSYBOX_ROOTFS_DIR     ?= tests/linux-bin/busybox
+BUSYBOX_ROOTFS_BINARY  ?= $(BUSYBOX_ROOTFS_DIR)/busybox
+BUSYBOX_ROOTFS_DISK    ?= $(BUSYBOX_ROOTFS_DIR)/busybox.raw
+BUSYBOX_ROOTFS_ARTIFACTS ?=
 
 # =============================================================================
 # Targets
@@ -71,7 +75,7 @@ ROOTFS_SMOKE_LOG      ?= target/rootfs-smoke.log
 .PHONY: help build release-build test clippy fmt check riscv-tests riscv-tests-build riscv-tests-clean \
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
         busybox-build linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
-        linux-rootfs-build rootfs-disk rootfs-smoke clean
+        linux-rootfs-build rootfs-disk rootfs-smoke busybox-rootfs-build busybox-rootfs-disk busybox-rootfs clean
 
 help:
 	@echo "Targets:"
@@ -100,6 +104,9 @@ help:
 	@echo "  linux-rootfs-build Build a separate Linux kernel without an embedded /init"
 	@echo "  rootfs-disk        Generate an ext4 root filesystem with /sbin/init"
 	@echo "  rootfs-smoke       Verify Linux boots directly from read-only /dev/vda"
+	@echo "  busybox-rootfs-build Build static GNU RV32 BusyBox with init and a shell (Linux host)"
+	@echo "  busybox-rootfs-disk Create a separate BusyBox ext4 root filesystem"
+	@echo "  busybox-rootfs     Boot the disk-root kernel into an interactive serial shell (Ctrl-C exits)"
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
@@ -237,6 +244,24 @@ opensbi-clean:
 
 busybox-build:
 	CROSS_COMPILE="$(CROSS_COMPILE)" bash tests/initramfs/build.sh
+
+busybox-rootfs-build:
+	BUSYBOX_ROOTFS_DIR="$(abspath $(BUSYBOX_ROOTFS_DIR))" CROSS_COMPILE="$(CROSS_COMPILE)" bash tests/initramfs/build.sh rootfs
+
+$(BUSYBOX_ROOTFS_BINARY): tests/initramfs/build.sh
+	$(MAKE) busybox-rootfs-build
+
+busybox-rootfs-disk: $(BUSYBOX_ROOTFS_BINARY)
+	@mkdir -p "$$(dirname "$(BUSYBOX_ROOTFS_DISK)")"
+	@test ! -e "$(BUSYBOX_ROOTFS_DISK)" || { printf '%s\n' 'Refusing to overwrite an existing disk image.' >&2; exit 1; }
+	python3 -I tests/initramfs/storage-disk.py create "$(BUSYBOX_ROOTFS_DISK)" --busybox "$(BUSYBOX_ROOTFS_BINARY)" --mke2fs "$(MKE2FS)" --debugfs "$(DEBUGFS)"
+
+busybox-rootfs: release-build
+	$(CARGO) run --release $(CARGO_FLAGS) -- \
+		"$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+		--dtb "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/rootfs.dtb,$(ROOTFS_DTB))" \
+		--kernel "$(if $(BUSYBOX_ROOTFS_ARTIFACTS),$(BUSYBOX_ROOTFS_ARTIFACTS)/Image,$(ROOTFS_IMAGE))" \
+		--disk "$(BUSYBOX_ROOTFS_DISK)" --max-cycles 18446744073709551615
 
 linux-build:
 	@test "$$(uname -s)" = Linux || \

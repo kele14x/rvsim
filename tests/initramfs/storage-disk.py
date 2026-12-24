@@ -12,7 +12,9 @@ parser.add_argument("operation", choices=["create", "sha256"])
 parser.add_argument("image", type=Path)
 parser.add_argument("--mke2fs", default="mke2fs")
 parser.add_argument("--debugfs", default="debugfs")
-parser.add_argument("--init", type=Path)
+userspace = parser.add_mutually_exclusive_group()
+userspace.add_argument("--init", type=Path)
+userspace.add_argument("--busybox", type=Path)
 args = parser.parse_args()
 
 if args.operation == "sha256":
@@ -29,6 +31,8 @@ else:
             parser.error(f"{tool} not found; install e2fsprogs on the image builder")
     if args.init is not None and not args.init.is_file():
         parser.error("init must be a regular file")
+    if args.busybox is not None and not args.busybox.is_file():
+        parser.error("busybox must be a regular file")
     with args.image.open("xb") as image:
         image.truncate(16 * 1024 * 1024)
     try:
@@ -49,8 +53,37 @@ else:
                 shutil.copyfile(args.init, init)
                 init.chmod(0o755)
                 paths.append(init)
+            if args.busybox is not None:
+                for name in ["bin", "sbin", "dev", "proc", "sys", "etc", "etc/init.d", "root", "tmp", "run"]:
+                    directory = root / name
+                    directory.mkdir()
+                    directory.chmod(0o1777 if name == "tmp" else 0o755)
+                    paths.append(directory)
+                busybox = root / "bin/busybox"
+                shutil.copyfile(args.busybox, busybox)
+                busybox.chmod(0o755)
+                paths.append(busybox)
+                for name in ["sh", "mount", "umount", "ls", "cat", "echo", "printf", "mkdir", "touch", "rm",
+                             "grep", "ps", "uname", "dmesg", "sleep", "true", "false", "readlink", "stat",
+                             "stty", "blockdev", "head", "wc", "sync", "poweroff"]:
+                    link = root / "bin" / name
+                    link.symlink_to("busybox")
+                    paths.append(link)
+                init = root / "sbin/init"
+                init.symlink_to("../bin/busybox")
+                paths.append(init)
+                for source, destination, mode in [("busybox-inittab", "etc/inittab", 0o644),
+                                                  ("busybox-rcS", "etc/init.d/rcS", 0o755)]:
+                    file = root / destination
+                    shutil.copyfile(Path(__file__).parent / source, file)
+                    file.chmod(mode)
+                    paths.append(file)
+                profile = root / "etc/profile"
+                profile.write_text("export PATH=/bin:/sbin\nexport HOME=/root\nexport TERM=vt100\nexport PS1='rvsim# '\ncd /root\n")
+                profile.chmod(0o644)
+                paths.append(profile)
             for path in [*paths, root]:
-                os.utime(path, (1700000000, 1700000000))
+                os.utime(path, (1700000000, 1700000000), follow_symlinks=False)
             env = {**os.environ, "E2FSPROGS_FAKE_TIME": "1700000000"}
             subprocess.run([
                 args.mke2fs, "-q", "-t", "ext4", "-b", "1024", "-I", "256", "-N", "4096",
