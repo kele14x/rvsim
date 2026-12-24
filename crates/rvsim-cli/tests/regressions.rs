@@ -866,7 +866,7 @@ else:
         marker = 'RVSIM_PERSIST_WRITE_OK'
     else:
         assert disk.read_bytes() == b'x' * 512
-        assert 'cat /persist.txt' in command
+        assert '/bin/busybox sha256sum /persist.txt' in command
         if case == 'mutate':
             disk.write_bytes(b'y' * 512)
         marker = 'RVSIM_PERSIST_REBOOT_OK'
@@ -930,6 +930,248 @@ signal.pause()
             assert!(saved.contains("PASS: read-only reboot image SHA-256 unchanged:"));
         }
     }
+}
+
+#[test]
+fn persistence_harness_checks_exact_bytes_and_enforces_marker_deadlines() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("python3")
+        .args(["-I", "-c"])
+        .arg(
+            r#"import hashlib
+import importlib.util
+import io
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('persistence', sys.argv[1])
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
+root = Path(sys.argv[2])
+base = root / 'base.raw'
+base.write_bytes(bytes(512))
+file = root / 'persist.txt'
+checksum = root / 'checksum.py'
+checksum.write_text('import hashlib, sys\nfrom pathlib import Path\nprint(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() + "  /persist.txt")\n')
+expected = (harness.PAYLOAD + '\n').encode()
+assert harness.PAYLOAD_SHA256 == hashlib.sha256(expected).hexdigest()
+commands = []
+
+class FakeGuest:
+    def __init__(self, args, disk, writable, log):
+        self.disk = disk
+        self.writable = writable
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+    def wait(self, *args):
+        pass
+    def command(self, command, marker):
+        if self.writable:
+            self.disk.write_bytes(b'x' * 512)
+            return
+        commands.append(command)
+        check = next(part.strip() for part in command.split('&&') if '/bin/busybox sha256sum' in part)
+        check = check.replace('/bin/busybox sha256sum /persist.txt', f'{sys.executable} {checksum} {file}')
+        result = subprocess.run(['/bin/sh', '-c', check], capture_output=True)
+        if result.returncode:
+            raise RuntimeError('Guest persistence verification failed')
+
+args = SimpleNamespace(disk=base)
+for data, valid in [(expected, True), (expected[:-1] + b'\0', False),
+                    (expected[:-1], False), (b'X' + expected[1:], False),
+                    (expected + b'\n', False)]:
+    file.write_bytes(data)
+    log = io.BytesIO()
+    with patch.object(harness, 'SerialGuest', FakeGuest):
+        try:
+            harness.persistence(args, log)
+        except RuntimeError as error:
+            assert not valid and 'verification failed' in str(error), error
+        else:
+            assert valid, repr(data)
+    assert base.read_bytes() == bytes(512)
+assert len(commands) == 5
+
+guest = harness.SerialGuest(SimpleNamespace(), base, False, io.BytesIO())
+guest.child = SimpleNamespace(poll=lambda: None)
+guest.transcript.extend(b'RVSIM_PERSIST_REBOOT_OK\nrvsim# ')
+pattern = rb'^RVSIM_PERSIST_REBOOT_OK\n[\s\S]*?rvsim# '
+for readings, expired in [([100, 100], False), ([101], True), ([100, 102], True)]:
+    guest.deadline = 101
+    with patch.object(harness.time, 'monotonic', side_effect=readings):
+        try:
+            guest.wait(pattern)
+        except TimeoutError as error:
+            assert expired and 'TIMEOUT:' in str(error), error
+        else:
+            assert not expired, readings
+guest.master, guest.slave = harness.pty.openpty()
+guest.original = harness.termios.tcgetattr(guest.slave)
+guest.child = SimpleNamespace(pid=1, poll=lambda: 0, wait=lambda **kwargs: 0)
+with patch.object(harness.os, 'killpg', side_effect=PermissionError(1, 'Operation not permitted')):
+    assert guest.signal_group(0)
+    try:
+        guest.signal_group(harness.signal.SIGKILL)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('Real signaling permission errors must not be ignored')
+reads = []
+def drain_read():
+    reads.append(1)
+    assert len(reads) <= 16, 'Serial draining was unbounded'
+with patch.object(guest, 'signal_group', return_value=False), \
+     patch.object(harness.select, 'select', return_value=([guest.master], [], [])), \
+     patch.object(guest, 'read', side_effect=drain_read):
+    guest.__exit__(None, None, None)
+assert len(reads) == 16
+print('PASS: exact bytes, deadline, and bounded drain regressions')
+"#,
+        )
+        .arg(root.join("tests/initramfs/disk-persistence.py"))
+        .arg(&directory.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn persistence_harness_cleans_owned_process_groups_with_bounded_draining() {
+    let directory = TestDirectory::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("python3")
+        .args(["-I", "-c"])
+        .arg(
+            r#"import importlib.util
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location('persistence', sys.argv[1])
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
+harness.CLEANUP_TIMEOUT = 0.5
+root = Path(sys.argv[2])
+wrapper = root / 'wrapper'
+wrapper.write_text('''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+import sys
+case = os.environ['TEST_GROUP_CASE']
+pidfile = Path(os.environ['TEST_GROUP_PIDS'])
+ready_read, ready_write = os.pipe()
+descendant = os.fork()
+if descendant == 0:
+    os.close(ready_read)
+    if case in ('stubborn', 'noisy'):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    pidfile.write_text(str(os.getpid()))
+    os.write(ready_write, b'1')
+    os.close(ready_write)
+    if case == 'noisy':
+        while True:
+            os.write(1, b'x' * 4096)
+    signal.pause()
+else:
+    os.close(ready_write)
+    os.read(ready_read, 1)
+    os.close(ready_read)
+    def stop(*_):
+        if case not in ('stubborn', 'noisy'):
+            os.waitpid(descendant, 0)
+        sys.exit(0)
+    if case == 'stubborn':
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGINT, stop)
+    if case == 'exit':
+        print('EARLY_EXIT', flush=True)
+        sys.exit(1)
+    if case == 'failure':
+        print('RVSIM_PERSIST_FAIL', flush=True)
+    else:
+        print('RVSIM_BUSYBOX_READY\\nrvsim# ', end='', flush=True)
+    signal.pause()
+''')
+wrapper.chmod(0o700)
+disk = root / 'disposable.raw'
+disk.write_bytes(bytes(512))
+args = SimpleNamespace(simulator=wrapper, firmware=disk, kernel=disk, dtb=disk, timeout=1)
+sentinel = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    status = Path(f'/proc/{pid}/stat')
+    if status.exists() and status.read_text().split(') ', 1)[1].startswith('Z'):
+        return False
+    return True
+
+try:
+    for case in ('pass', 'failure', 'timeout', 'exit', 'stubborn', 'noisy'):
+        pidfile = root / f'{case}.pid'
+        os.environ['TEST_GROUP_CASE'] = case
+        os.environ['TEST_GROUP_PIDS'] = str(pidfile)
+        log_path = root / f'{case}.log'
+        guest = None
+        started = time.monotonic()
+        try:
+            with log_path.open('wb') as log:
+                with harness.SerialGuest(args, disk, False, log) as guest:
+                    if case == 'noisy':
+                        guest.wait(rb'NEVER_MATCH')
+                    else:
+                        guest.wait(rb'^RVSIM_BUSYBOX_READY\n[\s\S]*?rvsim# ')
+                        if case == 'timeout':
+                            guest.wait(rb'NEVER_MATCH')
+        except (RuntimeError, TimeoutError) as error:
+            expected = {'failure': 'verification failed', 'timeout': 'TIMEOUT:',
+                        'exit': 'exited unexpectedly', 'stubborn': 'forced termination',
+                        'noisy': 'TIMEOUT:'}
+            assert case in expected and expected[case] in str(error), (case, error)
+        else:
+            assert case == 'pass', case
+        finally:
+            if guest is not None:
+                descendant = int(pidfile.read_text())
+                deadline = time.monotonic() + 2
+                while alive(descendant) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                leaked = alive(descendant)
+                if leaked:
+                    os.killpg(guest.child.pid, signal.SIGKILL)
+                assert not leaked, f'{case}: descendant leaked'
+                assert guest.child.poll() is not None, case
+        assert time.monotonic() - started < 4, case
+        assert log_path.exists() and log_path.stat().st_size > 0, case
+        assert sentinel.poll() is None, 'Unrelated process was terminated'
+finally:
+    sentinel.kill()
+    sentinel.wait(timeout=5)
+print('PASS: owned process groups and bounded cleanup')
+"#,
+        )
+        .arg(root.join("tests/initramfs/disk-persistence.py"))
+        .arg(&directory.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

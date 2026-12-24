@@ -17,6 +17,8 @@ import time
 
 
 PAYLOAD = "rvsim writable disk survives reboot"
+PAYLOAD_SHA256 = hashlib.sha256((PAYLOAD + "\n").encode()).hexdigest()
+CLEANUP_TIMEOUT = 10
 
 
 def sha256(path):
@@ -68,16 +70,18 @@ class SerialGuest:
 
     def wait(self, pattern, offset=0):
         while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"TIMEOUT: waiting for {pattern!r}")
             text = bytes(self.transcript[offset:]).replace(b"\r", b"")
             if re.search(rb"^RVSIM_PERSIST_FAIL$", text, re.MULTILINE):
                 raise RuntimeError("Guest persistence verification failed")
             if re.search(pattern, text, re.MULTILINE):
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError(f"TIMEOUT: waiting for {pattern!r}")
                 return
             if self.child.poll() is not None:
                 raise RuntimeError(f"Simulator exited unexpectedly: {self.child.returncode}")
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"TIMEOUT: waiting for {pattern!r}")
             if select.select([self.master], [], [], min(remaining, 0.5))[0]:
                 self.read()
 
@@ -87,23 +91,49 @@ class SerialGuest:
         os.write(self.master, text.encode())
         self.wait(b"^" + marker.encode() + rb"\n[\s\S]*?rvsim# ", offset)
 
+    def signal_group(self, sig):
+        try:
+            os.killpg(self.child.pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            if sig != 0:
+                raise
+            # A denied signal-0 probe still means the process group exists.
+            return True
+
     def __exit__(self, kind, error, traceback):
         forced = False
         try:
-            if self.child.poll() is None:
-                self.child.send_signal(signal.SIGINT)
-                try:
-                    self.child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.child.kill()
-                    self.child.wait()
-                    forced = True
-            while select.select([self.master], [], [], 0)[0]:
+            try:
+                self.signal_group(signal.SIGINT)
+                deadline = time.monotonic() + CLEANUP_TIMEOUT
+                reads = 16
+                while True:
+                    self.child.poll()
+                    if not self.signal_group(0):
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        forced = True
+                        break
+                    if select.select([self.master] if reads else [], [], [], min(remaining, 0.05))[0]:
+                        self.read()
+                        reads -= 1
+            finally:
+                self.signal_group(signal.SIGKILL)
+                self.child.wait(timeout=CLEANUP_TIMEOUT)
+            for _ in range(16):
+                if not select.select([self.master], [], [], 0)[0]:
+                    break
                 self.read()
             if termios.tcgetattr(self.slave) != self.original:
                 raise RuntimeError("Simulator did not restore host terminal attributes")
             if forced:
-                raise RuntimeError("Simulator required forced termination")
+                self.log.write(b"Cleanup: simulator process group required forced termination\n")
+                if kind is None:
+                    raise RuntimeError("Simulator required forced termination")
         finally:
             os.close(self.master)
             os.close(self.slave)
@@ -138,8 +168,7 @@ def persistence(args, log):
                 guest.command(
                     'test "$(blockdev --getro /dev/vda)" = 1 && '
                     'grep -q " / ext4 ro," /proc/mounts && '
-                    f'test "$(cat /persist.txt)" = "{PAYLOAD}" && '
-                    f'test "$(wc -c </persist.txt)" -eq {len(PAYLOAD) + 1} && '
+                    f'test "$(/bin/busybox sha256sum /persist.txt)" = "{PAYLOAD_SHA256}  /persist.txt" && '
                     'test ! -e /tmp/persistence-transient',
                     "RVSIM_PERSIST_REBOOT_OK",
                 )

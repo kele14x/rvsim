@@ -1,37 +1,33 @@
 # Known issues
 
-Remaining findings from the review of commit `0e71242`.
+Findings from the review of commit `0e71242`, updated on 2026-12-25.
 
-- **Source checked:** `2752d25`, on 2026-12-25.
-- **Scope:** Disk-persistence test harness; two P2 issues and one P3 issue remain open.
-- **Verification:** The source locations and unresolved behavior were checked. Reproduction notes below are from the prior review and were not rerun for this documentation update.
-- **Status:** Documentation only; no implementation fixes are included.
+- **Status:** All three tracked persistence-harness issues are resolved. No open findings remain from that review.
+- **Scope:** Harness and regression tests only; virtio-blk and synchronous DMA are unchanged by these fixes.
+- **Verification:** The four persistence-harness regression tests pass, including corruption, process cleanup, deadline, disposable-copy, and log-alias checks. The GNU BusyBox two-boot persistence test passes with the checksum comparison, unchanged base-image and read-only reboot hashes, and restored host terminal attributes. A real one-second GNU timeout retains the timeout diagnostic and serial log without changing the base image.
 
-The reviewed P1 write-through durability issue is fixed in `2752d25`: successful OUT requests synchronize the backing file before completion when FLUSH is not negotiated, and synchronization failures return IOERR.
+The reviewed P1 write-through durability issue was fixed separately in `2752d25`: successful OUT requests synchronize the backing file before completion when FLUSH is not negotiated, and synchronization failures return IOERR.
 
-## P2 — Persistence content verification is not byte-exact
+## Resolved P2 — Persistence content verification was not byte-exact
 
-- **Location:** [tests/initramfs/disk-persistence.py:141–142](tests/initramfs/disk-persistence.py#L141), `persistence()`.
-- **Problem:** The second boot compares `$(cat /persist.txt)` with the expected text and checks the file length separately. BusyBox ash command substitution discards NUL bytes and trailing newlines.
-- **Impact:** A file containing the expected payload followed by NUL instead of newline can pass both checks despite corrupted contents. The image hash check does not prevent this false positive: it only checks that the second boot leaves the already-written image unchanged.
-- **Review reproduction:** Both checks accepted `PAYLOAD + NUL`, which has the same length as the required `PAYLOAD + newline`.
-- **Suggested fix:** Compare bytes directly against a freshly generated expected file, or verify a guest-side checksum against the host-computed checksum. Ensure the required BusyBox applet is available.
-- **Required regression:** Accept the correct payload with its newline; reject an equal-length payload with NUL replacing that newline, as well as truncated or altered contents.
+- **Location:** [tests/initramfs/disk-persistence.py](tests/initramfs/disk-persistence.py), `persistence()`.
+- **Previous behavior:** Shell substitution discarded NUL bytes and trailing newlines. Replacing the required payload newline with NUL could pass the string and length checks.
+- **Fix:** Compare `/bin/busybox sha256sum /persist.txt` with the host-computed SHA-256 of the exact payload including its newline. Only the ASCII checksum output passes through shell substitution. The GNU BusyBox fixture has `CONFIG_SHA256SUM=y`; no image rebuild or new applet symlink is required.
+- **Regression:** Accept correct bytes; reject NUL replacing the newline, truncation, altered bytes, and an extra newline. Exercise the actual generated checksum comparison through a shell.
 
-## P2 — Simulator wrapper descendants can survive cleanup
+## Resolved P2 — Simulator wrapper descendants could survive cleanup
 
-- **Location:** [tests/initramfs/disk-persistence.py:47–54](tests/initramfs/disk-persistence.py#L47) and [93–102](tests/initramfs/disk-persistence.py#L93), `SerialGuest` process startup and cleanup.
-- **Problem:** The simulator starts in a new session, but cleanup sends SIGINT and, if needed, SIGKILL only to the immediate child PID. It does not clean up descendants when a configurable simulator wrapper forks another process, including when the wrapper has already exited. Serial draining is also unbounded.
-- **Impact:** Descendants may remain running after a test or timeout and may retain the PTY or disk file. A descendant continuously producing output can prevent cleanup from finishing.
-- **Review reproduction:** A disposable fake simulator forked a child; that descendant remained alive after context cleanup completed. The reproduction explicitly terminated the leaked process afterward.
-- **Suggested fix:** Terminate only the owned process group, including remaining members after the leader exits, with bounded escalation and bounded serial draining. Do not signal unrelated host processes.
-- **Required regression:** Use an owned wrapper/descendant fixture to verify cleanup after success, failure, timeout, and early wrapper exit, including a continuously writing descendant.
+- **Location:** [tests/initramfs/disk-persistence.py](tests/initramfs/disk-persistence.py), `SerialGuest.signal_group()` and `SerialGuest.__exit__()`.
+- **Previous behavior:** Cleanup targeted only the immediate PID, leaving wrapper descendants running. Continuous serial output could make draining unbounded.
+- **Fix:** Signal the owned process group created by `start_new_session=True`, including remaining members after the leader exits. Allow bounded graceful shutdown, then send SIGKILL and reap the immediate child with a timeout. Limit serial draining to 16 reads during graceful cleanup and 16 afterward. Preserve an existing test failure or timeout when forced termination is needed; an otherwise successful test fails if forced termination is required.
+- **Regression:** Real owned wrapper/descendant processes cover success, guest failure, timeout, early wrapper exit, ignored SIGINT, and continuous output. Verify descendants stop, the leader is reaped, logs remain, and an unrelated sentinel process is untouched. A continuously readable mocked PTY verifies the final drain limit.
+- **Boundary:** Cleanup covers the owned process group, not descendants that deliberately detach into another session or group.
 
-## P3 — Success markers can bypass an expired deadline
+## Resolved P3 — Success markers could bypass an expired deadline
 
-- **Location:** [tests/initramfs/disk-persistence.py:69–80](tests/initramfs/disk-persistence.py#L69), `SerialGuest.wait()`.
-- **Problem:** Marker matching returns success before checking the monotonic deadline.
-- **Impact:** Buffered output containing a complete marker may be accepted after the per-boot timeout has expired, for example after scheduling or serial-logging delays.
-- **Review reproduction:** `wait()` accepted a complete marker with its deadline set ten seconds in the past.
-- **Suggested fix:** Check deadline expiration before accepting a success marker, maintaining the existing per-boot timeout policy.
-- **Required regression:** Reject a matching marker when the deadline is already expired; accept it within the deadline and retain serial logs on timeout.
+- **Location:** [tests/initramfs/disk-persistence.py](tests/initramfs/disk-persistence.py), `SerialGuest.wait()`.
+- **Previous behavior:** Marker matching returned success before checking the per-boot monotonic deadline.
+- **Fix:** Check expiration before scanning output and again immediately before accepting a matching marker. The per-boot timeout policy is unchanged.
+- **Regression:** Accept a buffered marker within the deadline; reject one at an expired deadline or when time expires during matching. Existing timeout tests continue to preserve serial logs and the base image.
+
+Regression coverage is in [crates/rvsim-cli/tests/regressions.rs](crates/rvsim-cli/tests/regressions.rs).

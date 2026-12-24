@@ -536,21 +536,35 @@ make disk-persistence-smoke BUSYBOX_ROOTFS_ARTIFACTS=/path/to/busybox-artifacts 
     BUSYBOX_ROOTFS_DISK=/path/to/busybox-artifacts/busybox.raw
 ```
 
-The harness makes a private temporary disk copy, boots it writable, verifies
-`BLKROGET=0`, remounts `/` writable, writes known bytes, runs `sync`, and
-remounts `/` read-only. It then starts a **fresh simulator process** on the same
-copy with `--disk-ro`, checking the exact persisted contents,
-`BLKROGET=1`, and disappearance of a tmpfs file. This is a cold reboot test,
-not a guest reset-controller implementation. The rootfs DTB remains unchanged.
+The harness makes a private temporary disk copy, boots it with `--disk-rw`,
+verifies `BLKROGET=0`, remounts `/` writable, writes known bytes, runs `sync`,
+and remounts `/` read-only. It then starts a **fresh simulator process** on the
+same copy with `--disk-ro`, checking the persisted bytes with
+`/bin/busybox sha256sum` against a host-computed checksum that includes the
+payload's newline. The GNU BusyBox fixture enables `CONFIG_SHA256SUM=y`.
+It also checks `BLKROGET=1` and disappearance of a tmpfs file. This is a cold
+reboot test, not a guest reset-controller implementation. The rootfs DTB and
+synchronous DMA implementation remain unchanged.
 
 The copy is deleted on success, failure, or timeout. Both the original image
 hash and the second-boot copy hash are checked, and serial logs remain at
 `target/disk-persistence.log` on every test outcome. Log paths that alias input
-artifacts, including hard links, are rejected before truncation. Override
-`DISK_PERSISTENCE_TIMEOUT` (120 seconds **per boot**), `DISK_PERSISTENCE_LOG`, or
-`DISK_PERSISTENCE_SIMULATOR` as needed. Prebuilt guests need only Python 3 and
-the native Rust build tools; the original read-only BusyBox launch and existing
-Linux, storage, and rootfs smoke targets are unchanged.
+artifacts, including hard links, are rejected before truncation.
+
+Cleanup signals only the simulator's owned process group, including wrapper
+descendants that remain in that group. Graceful shutdown, forced termination,
+and serial draining are bounded; unrelated processes are not signaled.
+Descendants that deliberately detach into another session or process group are
+outside this cleanup boundary. Forced termination fails an otherwise successful
+run without replacing an existing test failure or timeout.
+
+Override `DISK_PERSISTENCE_TIMEOUT` (120 seconds **per boot**),
+`DISK_PERSISTENCE_LOG`, or `DISK_PERSISTENCE_SIMULATOR` as needed. Success markers
+are rejected after the per-boot deadline, even if already buffered. Prebuilt
+guests need only Python 3 and the native Rust build tools; the original read-only
+BusyBox launch and existing Linux, storage, and rootfs smoke targets are
+unchanged. See [Known issues](KNOWN_ISSUES.md) for the resolved harness findings
+and their regression coverage.
 
 ### Debug environment variables
 
