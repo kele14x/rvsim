@@ -494,6 +494,29 @@ diagnostics to `target/linux-smoke.log` on pass or failure. Override the
 120-second timeout with `LINUX_SMOKE_TIMEOUT` (in seconds) and the log path with
 `LINUX_SMOKE_LOG`.
 
+### Isolated virtio-net smoke test
+
+On Linux, build the network-test kernel and DTB with the GNU guest toolchain:
+
+```bash
+make -j"$(nproc)" linux-net-build
+```
+
+With OpenSBI and these artifacts built, run `make net-smoke`. For prebuilt
+artifacts from another machine, put `fw_jump.elf`, `net.dtb`, and `Image` in one
+folder and run `make net-smoke NET_SMOKE_ARTIFACTS=/path/to/artifacts`. The test
+uses Python 3 and Cargo's offline mode (Rust dependencies must already be
+cached); it needs neither host root privileges nor external network access.
+Override `NET_SMOKE_TIMEOUT` (120 seconds by default) or `NET_SMOKE_LOG`
+(`target/net-smoke.log`).
+
+The guest configures `eth0` as `192.0.2.2/24`, verifies a ping reply from
+`192.0.2.1` and its ARP entry, then prints `RVSIM_NET_OK` over serial. To use the
+same device with your own kernel and DTB, pass `--net`; the device uses modern
+virtio-MMIO at `0x10002000` on PLIC IRQ 2. The peer only answers ARP and IPv4
+ICMP echo requests in process. It opens no host sockets and does not provide
+DHCP, routing, or access to the host or internet.
+
 ### Read-only virtio-blk storage smoke test
 
 Build a separate storage-test kernel on Linux (or in a Linux container on

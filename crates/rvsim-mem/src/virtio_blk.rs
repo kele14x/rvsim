@@ -9,46 +9,21 @@ use rvsim_core::mem::Memory;
 use rvsim_core::trap::Trap;
 
 use crate::flat::FlatMemory;
+#[cfg(test)]
+use crate::virtio_mmio::NEEDS_RESET;
+use crate::virtio_mmio::{Descriptor, Transport, VERSION_1};
 
 pub const VIRTIO_BLK_BASE: u32 = 0x1000_1000;
 pub const VIRTIO_BLK_SIZE: u32 = 0x1000;
 pub const VIRTIO_BLK_IRQ: u32 = 1;
-const QUEUE_MAX: u32 = 128;
-const VERSION_1: u64 = 1 << 32;
 const RO: u64 = 1 << 5;
 const FLUSH: u64 = 1 << 9;
-const NEEDS_RESET: u32 = 64;
-
-#[derive(Default)]
-struct Transport {
-    feature_sel: u32,
-    driver_feature_sel: u32,
-    driver_features: u64,
-    queue_sel: u32,
-    queue_num: u32,
-    queue_ready: bool,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    last_avail: u16,
-    used_idx: u16,
-    interrupt: u32,
-    status: u32,
-}
 
 pub struct VirtioBlk {
     image: File,
     capacity: u64,
     read_only: bool,
-    transport: Transport,
-}
-
-#[derive(Clone, Copy)]
-struct Descriptor {
-    addr: u32,
-    len: u32,
-    flags: u16,
-    next: u16,
+    transport: Transport<1>,
 }
 
 impl VirtioBlk {
@@ -119,28 +94,11 @@ impl VirtioBlk {
     }
 
     pub fn read32(&self, offset: u32) -> Result<u32, Trap> {
-        if offset & 3 != 0 {
-            return Err(Trap::LoadAccessFault);
+        match offset {
+            0x100 => Ok(self.capacity as u32),
+            0x104 => Ok((self.capacity >> 32) as u32),
+            _ => self.transport.read32(offset, 2, self.features()),
         }
-        let t = &self.transport;
-        Ok(match offset {
-            0x000 => 0x7472_6976,
-            0x004 => 2,
-            0x008 => 2,
-            0x00c => 0x5256_534d,
-            0x010 => match t.feature_sel {
-                0 => self.features() as u32,
-                1 => (self.features() >> 32) as u32,
-                _ => 0,
-            },
-            0x034 if t.queue_sel == 0 => QUEUE_MAX,
-            0x044 if t.queue_sel == 0 => u32::from(t.queue_ready),
-            0x060 => t.interrupt,
-            0x070 => t.status,
-            0x100 => self.capacity as u32,
-            0x104 => (self.capacity >> 32) as u32,
-            _ => 0,
-        })
     }
 
     pub fn read8(&self, offset: u32) -> Result<u8, Trap> {
@@ -158,108 +116,40 @@ impl VirtioBlk {
     }
 
     pub fn write32(&mut self, offset: u32, value: u32, ram: &mut FlatMemory) -> Result<(), Trap> {
-        if offset & 3 != 0 {
-            return Err(Trap::StoreAccessFault);
-        }
-        if offset == 0x050 {
-            if value == 0
-                && self.transport.status & (4 | NEEDS_RESET | 128) == 4
-                && self.process_queue(ram).is_err()
+        if self
+            .transport
+            .write32(offset, value, self.features())?
+            .is_some()
+        {
+            let flush = self.transport.driver_features & FLUSH != 0;
+            if self
+                .transport
+                .process_queue(0, ram, usize::MAX, |ram, chain| {
+                    Self::request(
+                        &self.image,
+                        self.capacity,
+                        self.read_only,
+                        flush,
+                        ram,
+                        chain,
+                    )
+                })
+                .is_err()
             {
-                self.transport.status |= NEEDS_RESET;
-                self.transport.interrupt |= 2;
+                self.transport.needs_reset();
             }
-            return Ok(());
-        }
-        let features = self.features();
-        let t = &mut self.transport;
-        match offset {
-            0x014 => t.feature_sel = value,
-            0x024 => t.driver_feature_sel = value,
-            0x020 if t.status & 8 == 0 => match t.driver_feature_sel {
-                0 => t.driver_features = (t.driver_features & !0xffff_ffff) | u64::from(value),
-                1 => {
-                    t.driver_features = (t.driver_features & 0xffff_ffff) | (u64::from(value) << 32)
-                }
-                _ => {}
-            },
-            0x030 => t.queue_sel = value,
-            0x038 if t.queue_sel == 0 && !t.queue_ready => t.queue_num = value,
-            0x044 if t.queue_sel == 0 => t.queue_ready = value == 1,
-            0x064 => t.interrupt &= !value,
-            0x070 => {
-                if value == 0 {
-                    *t = Transport::default();
-                } else {
-                    t.status = value | (t.status & NEEDS_RESET);
-                    if t.driver_features & !features != 0 || t.driver_features & VERSION_1 == 0 {
-                        t.status &= !8;
-                    }
-                    if t.status & 8 == 0 {
-                        t.status &= !4;
-                    }
-                }
-            }
-            0x080 if t.queue_sel == 0 && !t.queue_ready => {
-                t.desc = (t.desc & !0xffff_ffff) | u64::from(value)
-            }
-            0x084 if t.queue_sel == 0 && !t.queue_ready => {
-                t.desc = (t.desc & 0xffff_ffff) | (u64::from(value) << 32)
-            }
-            0x090 if t.queue_sel == 0 && !t.queue_ready => {
-                t.avail = (t.avail & !0xffff_ffff) | u64::from(value)
-            }
-            0x094 if t.queue_sel == 0 && !t.queue_ready => {
-                t.avail = (t.avail & 0xffff_ffff) | (u64::from(value) << 32)
-            }
-            0x0a0 if t.queue_sel == 0 && !t.queue_ready => {
-                t.used = (t.used & !0xffff_ffff) | u64::from(value)
-            }
-            0x0a4 if t.queue_sel == 0 && !t.queue_ready => {
-                t.used = (t.used & 0xffff_ffff) | (u64::from(value) << 32)
-            }
-            _ => {}
         }
         Ok(())
     }
 
-    fn dma(ram: &FlatMemory, addr: u64, len: usize) -> Result<u32, Trap> {
-        let addr = u32::try_from(addr).map_err(|_| Trap::LoadAccessFault)?;
-        ram.slice(addr, len)?;
-        Ok(addr)
-    }
-
-    fn chain(&self, ram: &FlatMemory, desc: u32, head: u16) -> Result<Vec<Descriptor>, Trap> {
-        let mut chain = Vec::new();
-        let mut visited = [false; QUEUE_MAX as usize];
-        let mut index = head;
-        loop {
-            if u32::from(index) >= self.transport.queue_num || visited[index as usize] {
-                return Err(Trap::LoadAccessFault);
-            }
-            visited[index as usize] = true;
-            let bytes = ram.slice(desc + u32::from(index) * 16, 16)?;
-            let addr = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-            let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-            let flags = u16::from_le_bytes(bytes[12..14].try_into().unwrap());
-            if flags & !3 != 0 {
-                return Err(Trap::LoadAccessFault);
-            }
-            let entry = Descriptor {
-                addr: Self::dma(ram, addr, len as usize)?,
-                len,
-                flags,
-                next: u16::from_le_bytes(bytes[14..16].try_into().unwrap()),
-            };
-            chain.push(entry);
-            if flags & 1 == 0 {
-                return Ok(chain);
-            }
-            index = entry.next;
-        }
-    }
-
-    fn request(&self, ram: &mut FlatMemory, chain: &[Descriptor]) -> Result<u32, Trap> {
+    fn request(
+        image: &File,
+        capacity: u64,
+        read_only: bool,
+        flush: bool,
+        ram: &mut FlatMemory,
+        chain: &[Descriptor],
+    ) -> Result<u32, Trap> {
         let status = chain.last().ok_or(Trap::LoadAccessFault)?;
         if chain.len() < 2 || status.flags & 2 == 0 || status.len < 1 {
             return Err(Trap::LoadAccessFault);
@@ -278,8 +168,8 @@ impl VirtioBlk {
                     && data.iter().all(|d| d.flags & 2 != 0)
                     && len < u64::from(u32::MAX)
                     && len.is_multiple_of(512)
-                    && sector <= self.capacity
-                    && len / 512 <= self.capacity - sector =>
+                    && sector <= capacity
+                    && len / 512 <= capacity - sector =>
                 {
                     let mut offset = sector * 512;
                     result = 0;
@@ -290,11 +180,7 @@ impl VirtioBlk {
                         let mut addr = d.addr;
                         while remaining > 0 {
                             let count = remaining.min(buffer.len() as u32) as usize;
-                            if self
-                                .image
-                                .read_exact_at(&mut buffer[..count], offset)
-                                .is_err()
-                            {
+                            if image.read_exact_at(&mut buffer[..count], offset).is_err() {
                                 result = 1;
                                 break;
                             }
@@ -311,20 +197,20 @@ impl VirtioBlk {
                         }
                     }
                 }
-                1 if !self.read_only
+                1 if !read_only
                     && !data.is_empty()
                     && data.iter().all(|d| d.flags & 2 == 0)
                     && len < u64::from(u32::MAX)
                     && len.is_multiple_of(512)
-                    && sector <= self.capacity
-                    && len / 512 <= self.capacity - sector =>
+                    && sector <= capacity
+                    && len / 512 <= capacity - sector =>
                 {
                     let mut offset = sector * 512;
                     result = 0;
                     for d in data {
                         let bytes = ram.slice(d.addr, d.len as usize)?;
                         for chunk in bytes.chunks(4096) {
-                            if self.image.write_all_at(chunk, offset).is_err() {
+                            if image.write_all_at(chunk, offset).is_err() {
                                 result = 1;
                                 break;
                             }
@@ -334,17 +220,17 @@ impl VirtioBlk {
                             break;
                         }
                     }
-                    if result == 0 && self.transport.driver_features & FLUSH == 0 {
-                        result = u8::from(self.image.sync_all().is_err());
+                    if result == 0 && !flush {
+                        result = u8::from(image.sync_all().is_err());
                     }
                 }
-                4 if !self.read_only && self.transport.driver_features & FLUSH != 0 => {
+                4 if !read_only && flush => {
                     if data.is_empty() {
-                        result = u8::from(self.image.sync_all().is_err());
+                        result = u8::from(image.sync_all().is_err());
                     }
                 }
                 8 if len >= 20 && data.iter().all(|d| d.flags & 2 != 0) => {
-                    let id = if self.read_only {
+                    let id = if read_only {
                         b"rvsim-read-only-disk"
                     } else {
                         b"rvsim-writable-disk\0"
@@ -365,40 +251,6 @@ impl VirtioBlk {
         }
         ram.write8(status.addr, result)?;
         written.checked_add(1).ok_or(Trap::StoreAccessFault)
-    }
-
-    fn process_queue(&mut self, ram: &mut FlatMemory) -> Result<(), Trap> {
-        let t = &self.transport;
-        if !t.queue_ready || !t.queue_num.is_power_of_two() || t.queue_num > QUEUE_MAX {
-            return Err(Trap::LoadAccessFault);
-        }
-        if t.desc & 15 != 0 || t.avail & 1 != 0 || t.used & 3 != 0 {
-            return Err(Trap::LoadAccessFault);
-        }
-        let desc = Self::dma(ram, t.desc, t.queue_num as usize * 16)?;
-        let avail = Self::dma(ram, t.avail, 6 + t.queue_num as usize * 2)?;
-        let used = Self::dma(ram, t.used, 6 + t.queue_num as usize * 8)?;
-        let avail_idx = ram.read16(avail + 2)?;
-        if u32::from(avail_idx.wrapping_sub(t.last_avail)) > t.queue_num {
-            return Err(Trap::LoadAccessFault);
-        }
-        while self.transport.last_avail != avail_idx {
-            let slot = u32::from(self.transport.last_avail) % self.transport.queue_num;
-            let head = ram.read16(avail + 4 + slot * 2)?;
-            let chain = self.chain(ram, desc, head)?;
-            let written = self.request(ram, &chain)?;
-            let t = &mut self.transport;
-            let slot = u32::from(t.used_idx) % t.queue_num;
-            ram.write32(used + 4 + slot * 8, u32::from(head))?;
-            ram.write32(used + 8 + slot * 8, written)?;
-            t.used_idx = t.used_idx.wrapping_add(1);
-            t.last_avail = t.last_avail.wrapping_add(1);
-            ram.write16(used + 2, t.used_idx)?;
-            if ram.read16(avail)? & 1 == 0 {
-                t.interrupt |= 1;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -790,7 +642,7 @@ mod tests {
 
     #[test]
     fn malformed_dma_and_chains_require_reset_without_writing_status() {
-        for case in 0..8 {
+        for case in 0..10 {
             let (_image, mut device, mut ram) = fixture();
             match case {
                 0 => descriptor(&mut ram, 1, 0x1_8000_0400, 512, 3, 2),
@@ -799,11 +651,19 @@ mod tests {
                 3 => descriptor(&mut ram, 1, u64::from(DATA), 512, 7, 2),
                 4 => ram.write16(AVAIL + 4, 8).unwrap(),
                 5 => ram.write16(AVAIL + 2, 9).unwrap(),
-                6 => device.transport.used = 0x1000_0000,
-                7 => device.transport.queue_num = 3,
+                6 => device.transport.queues[0].used = 0x1000_0000,
+                7 => device.transport.queues[0].num = 3,
+                8 => device.transport.queues[0].used = u64::from(AVAIL + 4),
+                9 => descriptor(&mut ram, 2, u64::from(BASE), 1, 2, 0),
                 _ => unreachable!(),
             }
+            let before = ram.slice(BASE, 0x2000).unwrap().to_vec();
             notify(&mut device, &mut ram);
+            assert_eq!(
+                ram.slice(BASE, before.len()).unwrap(),
+                before,
+                "case {case}"
+            );
             assert_ne!(
                 device.read32(0x070).unwrap() & NEEDS_RESET,
                 0,
@@ -855,8 +715,8 @@ mod tests {
     #[test]
     fn ring_indices_wrap_and_unready_devices_do_not_process() {
         let (_image, mut device, mut ram) = fixture();
-        device.transport.last_avail = u16::MAX;
-        device.transport.used_idx = u16::MAX;
+        device.transport.queues[0].last_avail = u16::MAX;
+        device.transport.queues[0].used_idx = u16::MAX;
         ram.write16(AVAIL + 2, 0).unwrap();
         ram.write16(AVAIL + 4 + 7 * 2, 0).unwrap();
         device.write32(0x070, 11, &mut ram).unwrap();
@@ -867,6 +727,23 @@ mod tests {
         assert_eq!(ram.read8(STATUS), Ok(0));
         assert_eq!(ram.read16(USED + 2), Ok(0));
         assert_eq!(ram.read32(USED + 4 + 7 * 8), Ok(0));
+    }
+
+    #[test]
+    fn unready_block_queue_kick_is_ignored() {
+        let (_image, mut device, mut ram) = fixture();
+        device.write32(0x044, 0, &mut ram).unwrap();
+        notify(&mut device, &mut ram);
+        assert_eq!(device.read32(0x070), Ok(15));
+        assert!(!device.interrupt_pending());
+        assert_eq!(ram.read8(STATUS), Ok(0xff));
+        assert_eq!(ram.read16(USED + 2), Ok(0));
+
+        device.write32(0x044, 1, &mut ram).unwrap();
+        notify(&mut device, &mut ram);
+        assert_eq!(ram.read8(STATUS), Ok(0));
+        assert_eq!(ram.read16(USED + 2), Ok(1));
+        assert!(device.interrupt_pending());
     }
 
     #[test]

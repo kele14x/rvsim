@@ -1,14 +1,14 @@
 # TODO
 
-## Next: virtio-net with a host-only backend
+## Completed: virtio-net with a host-only backend
 
-- [ ] Add a virtio-net device using the existing virtio-MMIO infrastructure and Linux's standard virtio-net driver.
-- [ ] Implement the TX virtqueue: on notification, read Ethernet frames from guest RAM, hand them to the backend, and complete used descriptors.
-- [ ] Implement the RX virtqueue: write incoming frames into guest-provided buffers, complete used descriptors, and raise a virtual interrupt unless notifications are suppressed.
-- [ ] Add an in-process Ethernet peer that answers ARP and ICMP echo requests. No packets leave the simulator.
-- [ ] Add an automated test-harness smoke check that boots Linux, brings up `eth0` with a static IP, and pings the simulated peer, exercising both transmit and receive without root or external network access.
+- [x] Add a virtio-net device using the shared virtio-MMIO transport and Linux's standard virtio-net driver.
+- [x] Implement the TX virtqueue: on notification, read Ethernet frames from guest RAM, hand them to the backend, and complete used descriptors.
+- [x] Implement the RX virtqueue: write incoming frames into guest-provided buffers, complete used descriptors, and raise a virtual interrupt unless notifications are suppressed.
+- [x] Add an in-process Ethernet peer that answers ARP and ICMP echo requests. No packets leave the simulator.
+- [x] Add `make net-smoke` to boot Linux, bring up `eth0` with a static IP, and verify ARP and ping against the simulated peer without host root privileges or external network access.
 
-Virtqueue notifications trigger device work; DMA here means reading and writing guest RAM, not directly accessing the host network.
+Virtqueue notifications trigger device work; DMA here means reading and writing guest RAM, not directly accessing the host network. See the [smoke test instructions](README.md#isolated-virtio-net-smoke-test).
 
 ## Later
 

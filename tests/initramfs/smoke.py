@@ -14,6 +14,7 @@ import time
 
 MODES = {
     "linux": (b"RVSIM_LINUX_BOOT_OK", None, "Linux /init"),
+    "net": (b"RVSIM_NET_OK", b"RVSIM_NET_FAIL", "Linux virtio-net ARP and ping"),
     "storage": (b"RVSIM_STORAGE_OK", b"RVSIM_STORAGE_FAIL", "Linux /dev/vda verification"),
     "rootfs": (b"RVSIM_ROOTFS_OK", b"RVSIM_ROOTFS_FAIL", "Linux disk-root /sbin/init"),
 }
@@ -91,6 +92,8 @@ def smoke(args, log):
                               "--dtb", str(args.dtb), "--max-cycles", str(2**64 - 1)]
     if args.disk is not None:
         command += ["--disk-ro", str(args.disk)]
+    if args.mode == "net":
+        command += ["--net"]
     environment = os.environ.copy()
     for key in ("RVSIM_TRACE", "RVSIM_SBI_LOG", "RVSIM_UART_TRACE"):
         environment.pop(key, None)
@@ -152,7 +155,7 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
-    if args.mode != "linux" and args.disk is None:
+    if args.mode in ("storage", "rootfs") and args.disk is None:
         parser.error(f"--mode {args.mode} requires --disk")
     if args.command[:1] == ["--"]:
         args.command.pop(0)

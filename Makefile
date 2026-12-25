@@ -24,6 +24,7 @@ LINUX_DIR            := tests/linux
 LINUX_BIN_DIR        := tests/linux-bin
 LINUX_BUILD_DIR      := $(abspath $(LINUX_BIN_DIR)/build)
 LINUX_SMOKE_INIT     := tests/initramfs/smoke-init.S
+LINUX_SMOKE_INIT_FLAGS ?= -nostdlib
 LINUX_INITRAMFS      ?= $(LINUX_BUILD_DIR)/initramfs.list
 
 # riscv-tests suite prefixes. Override on the command line, e.g.
@@ -42,6 +43,12 @@ LINUX_SMOKE_ARTIFACTS ?=
 LINUX_SMOKE_TIMEOUT   ?= 120
 LINUX_SMOKE_LOG       ?= target/linux-smoke.log
 LINUX_EXTRA_CONFIG   ?=
+NET_BIN_DIR          ?= tests/linux-bin/net
+NET_IMAGE            := $(NET_BIN_DIR)/Image
+NET_DTB              := $(DEVICE_TREE_BIN_DIR)/net.dtb
+NET_SMOKE_ARTIFACTS  ?=
+NET_SMOKE_TIMEOUT    ?= 120
+NET_SMOKE_LOG        ?= target/net-smoke.log
 STORAGE_BIN_DIR      ?= tests/linux-bin/storage
 STORAGE_IMAGE        := $(STORAGE_BIN_DIR)/Image
 STORAGE_DTB          := $(DEVICE_TREE_BIN_DIR)/storage.dtb
@@ -78,7 +85,7 @@ DISK_PERSISTENCE_LOG     ?= target/disk-persistence.log
         opensbi opensbi-build opensbi-clean device-tree device-tree-clean \
         busybox-build linux linux-build linux-smoke linux-storage-build storage-disk storage-smoke \
         linux-rootfs-build rootfs-disk rootfs-smoke busybox-rootfs-build busybox-rootfs-disk busybox-rootfs \
-        disk-persistence-smoke clean
+        disk-persistence-smoke linux-net-build net-smoke clean
 
 help:
 	@echo "Targets:"
@@ -101,6 +108,8 @@ help:
 	@echo "  linux              Boot Linux (OpenSBI + kernel + DTB, release)"
 	@echo "  linux-build        Build the RV32 Linux smoke-test kernel with GNU (Linux host)"
 	@echo "  linux-smoke        Verify Linux reaches /init using prebuilt boot artifacts"
+	@echo "  linux-net-build    Build the Linux kernel and DTB for the virtio-net smoke test"
+	@echo "  net-smoke          Verify Linux ARP and ping against the in-process peer"
 	@echo "  linux-storage-build Build a separate Linux kernel for read-only storage verification"
 	@echo "  storage-disk       Generate the ext4 disk fixture containing hello.txt"
 	@echo "  storage-smoke      Verify read-only ext4 mount, file contents, and image integrity"
@@ -285,7 +294,7 @@ linux-build:
 		test "$$actual" = "$$expected" || \
 		{ printf '%s\n' 'Linux must be at the pinned revision (git submodule update -- tests/linux).' >&2; exit 1; }
 	@mkdir -p "$(LINUX_BUILD_DIR)"
-	$(CROSS_COMPILE)gcc -march=rv32gc -mabi=ilp32d -nostdlib -static -no-pie \
+	$(CROSS_COMPILE)gcc -march=rv32gc -mabi=ilp32d -static -no-pie $(LINUX_SMOKE_INIT_FLAGS) \
 		-o "$(LINUX_BUILD_DIR)/smoke-init" "$(LINUX_SMOKE_INIT)"
 	@printf '%s\n' 'dir /dev 0755 0 0' 'nod /dev/console 0600 0 0 c 5 1' \
 		'file /init $(LINUX_BUILD_DIR)/smoke-init 0755 0 0' >"$(LINUX_BUILD_DIR)/initramfs.list"
@@ -340,6 +349,24 @@ rootfs-smoke:
 		STORAGE_DISK="$(ROOTFS_DISK)" STORAGE_SMOKE_ARTIFACTS="$(ROOTFS_SMOKE_ARTIFACTS)" \
 		STORAGE_SMOKE_TIMEOUT="$(ROOTFS_SMOKE_TIMEOUT)" STORAGE_SMOKE_LOG="$(ROOTFS_SMOKE_LOG)" \
 		STORAGE_SMOKE_MODE=rootfs STORAGE_DTB_FILE=rootfs.dtb
+
+linux-net-build:
+	$(MAKE) linux-build LINUX_BIN_DIR="$(NET_BIN_DIR)" \
+		LINUX_SMOKE_INIT=tests/initramfs/net-init.c LINUX_SMOKE_INIT_FLAGS='-Wall -Wextra -Werror' \
+		LINUX_EXTRA_CONFIG='--enable NET --enable INET --enable NETDEVICES --enable VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_NET --disable IPV6 --disable WLAN --disable WIRELESS'
+	$(MAKE) "$(NET_DTB)"
+
+$(NET_DTB): $(DEVICE_TREE_DIR)/net.dts $(DEVICE_TREE_DIR)/rvsim.dts
+	@mkdir -p "$(DEVICE_TREE_BIN_DIR)"
+	dtc -I dts -O dtb -o "$@" "$<"
+
+net-smoke:
+	python3 -I tests/initramfs/smoke.py --mode net \
+		--firmware "$(if $(NET_SMOKE_ARTIFACTS),$(NET_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+		--dtb "$(if $(NET_SMOKE_ARTIFACTS),$(NET_SMOKE_ARTIFACTS)/net.dtb,$(NET_DTB))" \
+		--kernel "$(if $(NET_SMOKE_ARTIFACTS),$(NET_SMOKE_ARTIFACTS)/Image,$(NET_IMAGE))" \
+		--timeout "$(NET_SMOKE_TIMEOUT)" --log "$(NET_SMOKE_LOG)" \
+		-- $(CARGO) run --offline --release --quiet $(CARGO_FLAGS) --
 
 linux-storage-build:
 	$(MAKE) linux-build LINUX_BIN_DIR="$(STORAGE_BIN_DIR)" \

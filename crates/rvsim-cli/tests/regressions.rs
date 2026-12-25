@@ -352,7 +352,7 @@ fn smoke_harness(directory: &TestDirectory, mode: &str, firmware: &Path) -> Comm
         .arg(dtb)
         .arg("--log")
         .arg(directory.0.join("smoke.log"));
-    if mode != "linux" {
+    if matches!(mode, "storage" | "rootfs") {
         command.arg("--disk").arg(disk);
     }
     command
@@ -382,6 +382,12 @@ fn smoke_harness_checks_complete_uart_lines_for_each_mode_and_preserves_disks() 
     let directory = TestDirectory::new();
     for (mode, marker, failure, label) in [
         ("linux", "RVSIM_LINUX_BOOT_OK", None, "Linux /init"),
+        (
+            "net",
+            "RVSIM_NET_OK",
+            Some("RVSIM_NET_FAIL"),
+            "Linux virtio-net ARP and ping",
+        ),
         (
             "storage",
             "RVSIM_STORAGE_OK",
@@ -444,7 +450,7 @@ fn smoke_harness_checks_complete_uart_lines_for_each_mode_and_preserves_disks() 
                 }),
                 "{saved}"
             );
-            if mode != "linux" {
+            if matches!(mode, "storage" | "rootfs") {
                 assert!(saved.contains("PASS: backing image SHA-256 unchanged:"));
             }
             assert_eq!(fs::read(directory.0.join("disk.raw")).unwrap(), [0x5a; 512]);
@@ -622,12 +628,14 @@ fn smoke_make_targets_select_artifacts_and_check_markers_and_disk_integrity() {
         "rvsim.dtb",
         "storage.dtb",
         "rootfs.dtb",
+        "net.dtb",
     ] {
         directory.write(name, b"guest artifact");
     }
     let args_file = directory.0.join("args.txt");
     for (target, prefix, dtb, marker) in [
         ("linux-smoke", "LINUX", "rvsim.dtb", "RVSIM_LINUX_BOOT_OK"),
+        ("net-smoke", "NET", "net.dtb", "RVSIM_NET_OK"),
         (
             "storage-smoke",
             "STORAGE",
@@ -636,11 +644,12 @@ fn smoke_make_targets_select_artifacts_and_check_markers_and_disk_integrity() {
         ),
         ("rootfs-smoke", "ROOTFS", "rootfs.dtb", "RVSIM_ROOTFS_OK"),
     ] {
+        let has_disk = matches!(prefix, "STORAGE" | "ROOTFS");
         for (result, status, mutate, pass) in [
             (marker, "0", "0", true),
             ("RVSIM_OTHER_OK", "0", "0", false),
             ("GUEST_FAILURE", "1", "0", false),
-            (marker, "0", "1", target == "linux-smoke"),
+            (marker, "0", "1", !has_disk),
         ] {
             let disk = directory.write("disk.raw", &[0; 512]);
             let log = directory.0.join("make-smoke.log");
@@ -654,7 +663,7 @@ fn smoke_make_targets_select_artifacts_and_check_markers_and_disk_integrity() {
                     directory.0.display()
                 ))
                 .arg(format!("{prefix}_SMOKE_LOG={}", log.display()));
-            if target != "linux-smoke" {
+            if has_disk {
                 command.arg(format!("{prefix}_DISK={}", disk.display()));
             }
             let output = command
@@ -677,12 +686,14 @@ fn smoke_make_targets_select_artifacts_and_check_markers_and_disk_integrity() {
                 assert!(!args.contains(option), "{args}");
             }
             assert!(args.contains("\n--max-cycles\n18446744073709551615\n"));
-            assert_eq!(args.contains("\n--disk-ro\n"), target != "linux-smoke");
+            assert_eq!(args.contains("\n--disk-ro\n"), has_disk);
+            assert_eq!(args.contains("\n--net\n"), prefix == "NET");
+            assert_eq!(args.contains("\n--offline\n"), prefix == "NET");
             for name in ["fw_jump.elf", dtb, "Image"] {
                 assert!(args.contains(&directory.0.join(name).display().to_string()));
             }
             assert!(saved.starts_with(result), "{saved}");
-            if target != "linux-smoke" {
+            if has_disk {
                 assert!(
                     saved.contains(if mutate == "1" {
                         "FAIL: backing image SHA-256 changed"

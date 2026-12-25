@@ -19,6 +19,7 @@ use rvsim_mem::flat::FlatMemory;
 use rvsim_mem::plic::Plic;
 use rvsim_mem::uart::Uart;
 use rvsim_mem::virtio_blk::VirtioBlk;
+use rvsim_mem::virtio_net::VirtioNet;
 
 static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 extern "C" fn request_exit(signal: libc::c_int) {
@@ -146,6 +147,7 @@ struct CliArgs {
     tohost_elf: Option<String>,
     max_cycles: Option<u64>,
     disk: Option<DiskArgs>,
+    net: bool,
     gdb_port: Option<u16>,
 }
 
@@ -160,6 +162,7 @@ fn parse_args() -> CliArgs {
     let mut max_cycles: Option<u64> = None;
     let mut tohost_elf: Option<String> = None;
     let mut disk: Option<DiskArgs> = None;
+    let mut net = false;
     let mut gdb_port = None;
 
     let mut iter = env::args().skip(1);
@@ -250,6 +253,7 @@ fn parse_args() -> CliArgs {
                         }),
                 );
             }
+            "--net" => net = true,
             "--disk" | "--disk-ro" | "--disk-rw" => {
                 if disk.is_some() {
                     eprintln!("--disk, --disk-ro and --disk-rw accept exactly one disk image");
@@ -301,6 +305,7 @@ fn parse_args() -> CliArgs {
         tohost_elf,
         max_cycles,
         disk,
+        net,
         gdb_port,
     }
 }
@@ -337,6 +342,7 @@ fn print_usage() {
     eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
     eprintln!("  --gdb <port>          Wait paused for GDB on 127.0.0.1 (0 picks a free port).");
+    eprintln!("  --net                 Attach virtio-net with an in-process ARP/ping peer.");
     eprintln!("  --disk <path>         Attach a writable copy of a raw disk image. The");
     eprintln!("                        copy is made in the temp dir and deleted on exit.");
     eprintln!("  --disk-ro <path>      Attach a read-only raw virtio-blk disk image.");
@@ -471,6 +477,7 @@ fn run(args: CliArgs) -> i32 {
     };
     let mut bus = Bus::new(ram, Clint::new(), Plic::new(), uart);
     bus.virtio_blk = disk;
+    bus.virtio_net = args.net.then(VirtioNet::default);
 
     // For PIE firmware (ET_DYN, e.g. OpenSBI fw_jump.elf), p_paddr is a
     // *relative* offset — the previous stage chooses the load base. Default

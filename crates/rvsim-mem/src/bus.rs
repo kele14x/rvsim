@@ -9,6 +9,8 @@ use crate::flat::FlatMemory;
 use crate::plic::{Plic, PLIC_BASE, PLIC_SIZE};
 use crate::uart::{Uart, UART_BASE, UART_SIZE};
 use crate::virtio_blk::{VirtioBlk, VIRTIO_BLK_BASE, VIRTIO_BLK_IRQ, VIRTIO_BLK_SIZE};
+use crate::virtio_mmio::read_empty_slot;
+use crate::virtio_net::{VirtioNet, VIRTIO_NET_BASE, VIRTIO_NET_IRQ, VIRTIO_NET_SIZE};
 
 pub struct Bus {
     pub ram: FlatMemory,
@@ -16,6 +18,7 @@ pub struct Bus {
     pub plic: Plic,
     pub uart: Uart,
     pub virtio_blk: Option<VirtioBlk>,
+    pub virtio_net: Option<VirtioNet>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +27,7 @@ enum Region {
     Plic(u32),
     Uart(u32),
     VirtioBlk(u32),
+    VirtioNet(u32),
     Ram,
 }
 
@@ -35,6 +39,7 @@ impl Bus {
             plic,
             uart,
             virtio_blk: None,
+            virtio_net: None,
         }
     }
 
@@ -47,6 +52,8 @@ impl Bus {
             Region::Uart(addr - UART_BASE)
         } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&addr) {
             Region::VirtioBlk(addr - VIRTIO_BLK_BASE)
+        } else if (VIRTIO_NET_BASE..VIRTIO_NET_BASE + VIRTIO_NET_SIZE).contains(&addr) {
+            Region::VirtioNet(addr - VIRTIO_NET_BASE)
         } else {
             Region::Ram
         }
@@ -68,6 +75,15 @@ impl Bus {
             self.plic.set_pending(VIRTIO_BLK_IRQ);
         } else {
             self.plic.clear_pending(VIRTIO_BLK_IRQ);
+        }
+        if self
+            .virtio_net
+            .as_ref()
+            .is_some_and(VirtioNet::interrupt_pending)
+        {
+            self.plic.set_pending(VIRTIO_NET_IRQ);
+        } else {
+            self.plic.clear_pending(VIRTIO_NET_IRQ);
         }
     }
 
@@ -98,6 +114,7 @@ impl Memory for Bus {
             Region::Plic(off) => self.plic.read8(off),
             Region::Uart(off) => self.uart.read8(off),
             Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read8(off)),
+            Region::VirtioNet(off) => self.virtio_net.as_ref().map_or(Ok(0), |d| d.read8(off)),
             Region::Ram => self.ram.read8(addr),
         }
     }
@@ -108,6 +125,7 @@ impl Memory for Bus {
             Region::Plic(off) => self.plic.read16(off),
             Region::Uart(off) => self.uart.read16(off),
             Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read16(off)),
+            Region::VirtioNet(off) => self.virtio_net.as_ref().map_or(Ok(0), |d| d.read16(off)),
             Region::Ram => self.ram.read16(addr),
         }
     }
@@ -118,6 +136,10 @@ impl Memory for Bus {
             Region::Plic(off) => self.plic.read32(off),
             Region::Uart(off) => self.uart.read32(off),
             Region::VirtioBlk(off) => self.virtio_blk.as_ref().map_or(Ok(0), |d| d.read32(off)),
+            Region::VirtioNet(off) => self
+                .virtio_net
+                .as_ref()
+                .map_or_else(|| read_empty_slot(off), |d| d.read32(off)),
             Region::Ram => self.ram.read32(addr),
         }
     }
@@ -127,7 +149,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.write8(off, val),
             Region::Plic(off) => self.plic.write8(off, val),
             Region::Uart(off) => self.uart.write8(off, val),
-            Region::VirtioBlk(_) => Err(Trap::StoreAccessFault),
+            Region::VirtioBlk(_) | Region::VirtioNet(_) => Err(Trap::StoreAccessFault),
             Region::Ram => self.ram.write8(addr, val),
         }
     }
@@ -137,7 +159,7 @@ impl Memory for Bus {
             Region::Clint(off) => self.clint.write16(off, val),
             Region::Plic(off) => self.plic.write16(off, val),
             Region::Uart(off) => self.uart.write16(off, val),
-            Region::VirtioBlk(_) => Err(Trap::StoreAccessFault),
+            Region::VirtioBlk(_) | Region::VirtioNet(_) => Err(Trap::StoreAccessFault),
             Region::Ram => self.ram.write16(addr, val),
         }
     }
@@ -148,6 +170,10 @@ impl Memory for Bus {
             Region::Plic(off) => self.plic.write32(off, val),
             Region::Uart(off) => self.uart.write32(off, val),
             Region::VirtioBlk(off) => match &mut self.virtio_blk {
+                Some(device) => device.write32(off, val, &mut self.ram),
+                None => Ok(()),
+            },
+            Region::VirtioNet(off) => match &mut self.virtio_net {
                 Some(device) => device.write32(off, val, &mut self.ram),
                 None => Ok(()),
             },
@@ -188,6 +214,15 @@ mod tests {
         let (mut bus, _) = make_bus();
         bus.write32(0x8000_0000, 0xDEAD_BEEF).unwrap();
         assert_eq!(bus.read32(0x8000_0000).unwrap(), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn disabled_nic_reports_an_empty_virtio_mmio_slot() {
+        let (bus, _) = make_bus();
+        for (offset, value) in [(0, 0x7472_6976), (4, 2), (8, 0), (0x34, 0), (0x70, 0)] {
+            assert_eq!(bus.read32(VIRTIO_NET_BASE + offset), Ok(value));
+        }
+        assert_eq!(bus.read32(VIRTIO_NET_BASE + 1), Err(Trap::LoadAccessFault));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+/include/ "rvsim.dts"
+
+&{/soc} {
+    virtio@10002000 {
+        compatible = "virtio,mmio";
+        reg = <0x10002000 0x1000>;
+        interrupt-parent = <&plic>;
+        interrupts = <2>;
+    };
+};
