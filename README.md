@@ -567,8 +567,7 @@ Override `DISK_PERSISTENCE_TIMEOUT` (120 seconds **per boot**),
 are rejected after the per-boot deadline, even if already buffered. Prebuilt
 guests need only Python 3 and the native Rust build tools; the original read-only
 BusyBox launch and existing Linux, storage, and rootfs smoke targets are
-unchanged. See [Known issues](KNOWN_ISSUES.md) for the resolved harness findings
-and their regression coverage.
+unchanged.
 
 ### GDB remote debugging
 
