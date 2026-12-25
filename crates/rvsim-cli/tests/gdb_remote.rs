@@ -52,12 +52,17 @@ fn put32(bytes: &mut [u8], offset: usize, value: u32) {
 }
 
 fn elf32(entry_offset: u32, tohost: bool) -> Vec<u8> {
+    elf32_image(entry_offset, tohost, false)
+}
+
+fn elf32_image(entry_offset: u32, tohost: bool, pie: bool) -> Vec<u8> {
+    let base = if pie { 0 } else { BASE };
     let mut elf = vec![0; 0x3a0];
     elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
-    put16(&mut elf, 16, 2);
+    put16(&mut elf, 16, if pie { 3 } else { 2 });
     put16(&mut elf, 18, 243);
     put32(&mut elf, 20, 1);
-    put32(&mut elf, 24, BASE + entry_offset);
+    put32(&mut elf, 24, base + entry_offset);
     put32(&mut elf, 28, 52);
     put32(&mut elf, 32, 0x300);
     put32(&mut elf, 36, 5); // EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE
@@ -67,8 +72,8 @@ fn elf32(entry_offset: u32, tohost: bool) -> Vec<u8> {
     for (offset, value) in [
         (52, 1),
         (56, 0x100),
-        (60, BASE),
-        (64, BASE),
+        (60, base),
+        (64, base),
         (68, 0x100),
         (72, 0x100),
         (76, 7),
@@ -100,7 +105,7 @@ fn elf32(entry_offset: u32, tohost: bool) -> Vec<u8> {
     elf[0x240..0x248].copy_from_slice(b"\0tohost\0");
     if tohost {
         put32(&mut elf, 0x210, 1); // st_name
-        put32(&mut elf, 0x214, BASE + 0xe0);
+        put32(&mut elf, 0x214, base + 0xe0);
         put32(&mut elf, 0x218, 8);
         elf[0x21c] = 0x11; // global object
         put16(&mut elf, 0x21e, 1);
@@ -109,7 +114,7 @@ fn elf32(entry_offset: u32, tohost: bool) -> Vec<u8> {
     for (offset, value) in [
         (4, 1),
         (8, 7),
-        (12, BASE),
+        (12, base),
         (16, 0x100),
         (20, 0x100),
         (32, 4),
@@ -146,7 +151,7 @@ fn log(path: &Path) -> String {
 
 struct OutputPipe {
     reader: File,
-    // Keep a parent-owned writer solely for POLLOUT, never inject guest bytes.
+    // Observe POLLOUT, or prefill stdout while the guest is stopped.
     writer: File,
 }
 
@@ -212,34 +217,61 @@ impl OutputPipe {
         }
     }
 
-    fn drain_guest_bytes(&mut self, expected: usize) {
-        assert!(
-            expected <= 4 * 1024 * 1024,
-            "unbounded UART backlog: {expected}"
+    fn prefill(&mut self) -> usize {
+        // The child shares these flags; restore blocking writes before resuming it.
+        let fd = self.writer.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            -1
         );
+        let mut count = 0;
+        let mut chunk = 4096;
+        let bytes = [b'A'; 4096];
+        loop {
+            match self.writer.write(&bytes[..chunk]) {
+                Ok(0) => panic!("stdout prefill returned zero"),
+                Ok(written) => count += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && chunk > 1 => chunk = 1,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("stdout prefill: {error}"),
+            }
+            assert!(count <= 4 * 1024 * 1024, "stdout PIPE never filled");
+        }
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, -1);
+        assert_eq!(self.pending(), count);
+        assert_eq!(self.wait_full(), count);
+        count
+    }
+
+    fn read_bytes(&mut self, expected: usize) -> Vec<u8> {
+        assert!(expected <= 4 * 1024 * 1024, "unbounded stdout backlog");
         let deadline = Instant::now() + IO_TIMEOUT;
+        let mut bytes = vec![0; expected];
         let mut read = 0;
-        let mut buffer = [0; 4096];
         while read < expected {
             assert!(
                 Instant::now() < deadline,
-                "UART bytes lost: {read}/{expected}"
+                "stdout bytes lost: {read}/{expected}"
             );
-            let remaining = buffer.len().min(expected - read);
-            match self.reader.read(&mut buffer[..remaining]) {
+            match self.reader.read(&mut bytes[read..]) {
                 Ok(0) => panic!("stdout PIPE closed prematurely"),
-                Ok(count) => {
-                    assert!(
-                        buffer[..count].iter().all(|byte| *byte == b'A'),
-                        "non-guest UART bytes"
-                    );
-                    read += count;
-                }
+                Ok(count) => read += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => panic!("stdout PIPE read: {error}"),
             }
         }
+        bytes
+    }
+
+    fn drain_guest_bytes(&mut self, expected: usize) {
+        assert!(
+            self.read_bytes(expected).iter().all(|byte| *byte == b'A'),
+            "non-guest UART bytes"
+        );
         assert_eq!(self.pending(), 0, "duplicated UART bytes");
     }
 }
@@ -257,8 +289,12 @@ impl Simulator {
     }
 
     fn spawn_with_output(entry: u32, tohost: bool, arguments: &[&str], piped: bool) -> Self {
+        Self::spawn_elf(&elf32(entry, tohost), arguments, piped)
+    }
+
+    fn spawn_elf(elf: &[u8], arguments: &[&str], piped: bool) -> Self {
         let directory = TestDirectory::new();
-        let firmware = directory.write("guest.elf", &elf32(entry, tohost));
+        let firmware = directory.write("guest.elf", elf);
         directory.write("disk.raw", &[0; 512]);
         let output_pipe = piped.then(OutputPipe::new);
         let stdout = output_pipe.as_ref().map_or_else(
@@ -802,6 +838,69 @@ fn handshake_chunked_target_xml_threads_and_no_ack() {
 }
 
 #[test]
+fn q_offsets_are_zero_for_fixed_elf_even_with_ignored_load_base() {
+    for extra in [vec![], vec!["--load-base", "0x81234000"]] {
+        let mut simulator = Simulator::start(0x40, false, &extra);
+        let mut rsp = simulator.connect();
+        assert_stop(&rsp.command("?"), 5);
+        assert_eq!(rsp.command("qOffsets"), b"Text=0;Data=0;Bss=0");
+        assert_eq!(rsp.u32_register(32), BASE + 0x40);
+        assert_eq!(rsp.u32_register(4), 0, "guest must start paused");
+        assert_eq!(rsp.memory(BASE + 0x40, 4), 0x0000_0217u32.to_le_bytes());
+        assert_stop(&rsp.command("s"), 5);
+        assert_eq!(rsp.u32_register(32), BASE + 0x44);
+        assert_eq!(rsp.u32_register(4), BASE + 0x40);
+        assert_eq!(rsp.command("qOffsets"), b"Text=0;Data=0;Bss=0");
+        if !extra.is_empty() {
+            assert!(simulator.stderr().contains("ignored (ELF is not PIE)"));
+        }
+        kill_debugger(&mut rsp, &mut simulator);
+    }
+}
+
+#[test]
+fn q_offsets_match_pie_load_base_not_entry_or_current_pc() {
+    for (load_base, extra) in [
+        (BASE, vec![]),
+        (0x8123_4000, vec!["--load-base", "0x81234000"]),
+    ] {
+        for entry in [0, 0x40] {
+            let elf = elf32_image(entry, false, true);
+            let mut arguments = vec!["--gdb", "0"];
+            arguments.extend_from_slice(&extra);
+            let mut simulator = Simulator::spawn_elf(&elf, &arguments, false);
+            let mut rsp = simulator.connect();
+            let offsets = format!("Text={load_base:x};Data={load_base:x};Bss={load_base:x}");
+            assert_stop(&rsp.command("?"), 5);
+            assert_eq!(rsp.command("qOffsets"), offsets.as_bytes());
+            assert_eq!(rsp.u32_register(32), load_base + entry);
+            assert_eq!(rsp.u32_register(1), 0, "guest must start paused");
+            assert_eq!(rsp.u32_register(4), 0, "guest must start paused");
+            assert_eq!(rsp.memory(load_base, 0x18), elf[0x100..0x118]);
+            assert_eq!(rsp.memory(load_base + 0xc0, 16), [0xa5; 16]);
+            assert_stop(&rsp.command("s"), 5);
+            assert_eq!(rsp.u32_register(32), load_base + entry + 4);
+            if entry == 0 {
+                assert_eq!(rsp.u32_register(1), 7);
+            } else {
+                assert_eq!(rsp.u32_register(4), load_base + entry);
+            }
+            assert_eq!(rsp.command("qOffsets"), offsets.as_bytes());
+
+            rsp.set_u32(32, load_base + 0x80);
+            assert_eq!(rsp.command("qOffsets"), offsets.as_bytes());
+            rsp.ok(&format!("Z0,{:x},4", load_base + 0x84));
+            assert_stop(&rsp.command("c"), 5);
+            assert_eq!(rsp.u32_register(32), load_base + 0x84);
+            assert_eq!(rsp.u32_register(5), 1);
+            assert_eq!(rsp.command("qOffsets"), offsets.as_bytes());
+            assert_eq!(rsp.memory(load_base + 0x80, 8), elf[0x180..0x188]);
+            kill_debugger(&mut rsp, &mut simulator);
+        }
+    }
+}
+
+#[test]
 fn register_packets_round_trip_integer_pc_and_declared_fp64() {
     let mut simulator = Simulator::start(0, false, &[]);
     let mut rsp = simulator.connect();
@@ -984,6 +1083,75 @@ fn ram_hex_binary_writes_and_errors_are_preflighted_atomically() {
     ] {
         rsp.error(malformed.as_bytes());
     }
+    kill_debugger(&mut rsp, &mut simulator);
+}
+
+#[test]
+fn binary_memory_writes_use_full_negotiated_packet_size_and_keep_limits() {
+    let mut simulator = Simulator::start(0, false, &[]);
+    let mut rsp = simulator.connect();
+    let supported = String::from_utf8(rsp.command("qSupported")).unwrap();
+    let packet_size = supported
+        .split(';')
+        .find_map(|item| item.strip_prefix("PacketSize="))
+        .map(|size| usize::from_str_radix(size, 16).unwrap())
+        .expect("PacketSize");
+    assert_eq!(packet_size, 4096);
+    let address = BASE + 0x1000;
+    let read_limit = packet_size / 2;
+    let header_len = format!("X{address:x},{:x}:", read_limit + 1).len();
+    let max_len = packet_size - header_len;
+    for len in [2048, 2049, max_len] {
+        for pattern in [b"A".as_slice(), b"$#}*", b"$#}*\x00\x03\xff\x80"] {
+            let bytes: Vec<_> = pattern.iter().copied().cycle().take(len).collect();
+            let mut packet = format!("X{address:x},{len:x}:").into_bytes();
+            packet.extend_from_slice(&bytes);
+            assert_eq!(packet.len(), header_len + len);
+            rsp.send(&packet);
+            assert_eq!(rsp.receive(), b"OK", "X length {len}");
+            for (index, chunk) in bytes.chunks(read_limit).enumerate() {
+                let reply = rsp.command(&format!(
+                    "m{:x},{:x}",
+                    address + (index * read_limit) as u32,
+                    chunk.len()
+                ));
+                assert_eq!(unhex(&reply), chunk);
+                assert!(reply.len() <= packet_size);
+            }
+        }
+    }
+    rsp.error(format!("m{address:x},{:x}", read_limit + 1).as_bytes());
+    let stable: Vec<_> = (0..max_len)
+        .map(|index| b"$#}*\x00\x03\xff\x80"[index % 8])
+        .collect();
+    for pattern in [b"A".as_slice(), b"$#}*"] {
+        let mut packet = format!("X{address:x},{:x}:", max_len + 1).into_bytes();
+        packet.extend(pattern.iter().copied().cycle().take(max_len + 1));
+        assert_eq!(packet.len(), packet_size + 1);
+        rsp.write(&frame(&packet));
+        assert_eq!(rsp.event(), Event::Ack(false), "oversized X must be NAKed");
+        assert_eq!(rsp.command("qC"), b"QC1", "recover after oversized X");
+        for (index, chunk) in stable.chunks(read_limit).enumerate() {
+            assert_eq!(
+                rsp.memory(address + (index * read_limit) as u32, chunk.len()),
+                chunk,
+                "oversized X partially changed RAM"
+            );
+        }
+    }
+    let last = RAM_END - read_limit as u32;
+    let mut seed = format!("X{last:x},{read_limit:x}:").into_bytes();
+    seed.extend(vec![0x5a; read_limit]);
+    rsp.send(&seed);
+    assert_eq!(rsp.receive(), b"OK");
+    for address in [last, u32::MAX - read_limit as u32 + 1] {
+        let mut packet = format!("X{address:x},{:x}:", read_limit + 1).into_bytes();
+        packet.extend(vec![b'A'; read_limit + 1]);
+        assert!(packet.len() <= packet_size);
+        rsp.error(&packet);
+        assert_eq!(rsp.memory(last, read_limit), vec![0x5a; read_limit]);
+    }
+    assert!(simulator.stdout().is_empty(), "invalid X reached MMIO");
     kill_debugger(&mut rsp, &mut simulator);
 }
 
@@ -1527,6 +1695,131 @@ fn regression_uart_full_pipe_sigterm_is_bounded_and_cleans_disk() {
     assert_ephemeral_disk_cleaned(&simulator, &copy);
 }
 
+fn final_pass_pipe_guest() -> (Simulator, Rsp, PathBuf, usize) {
+    let mut simulator =
+        Simulator::spawn_with_output(0x40, true, &["--gdb", "0", "--disk", "@disk"], true);
+    simulator.listening_port();
+    let copy = ephemeral_copy(&simulator);
+    let mut rsp = simulator.connect();
+    assert_stop(&rsp.command("s"), 5);
+    assert_stop(&rsp.command("s"), 5);
+    assert_eq!(
+        rsp.u32_register(32),
+        BASE + 0x48,
+        "next step writes tohost PASS"
+    );
+    let filled = simulator.output_pipe.as_mut().unwrap().prefill();
+    (simulator, rsp, copy, filled)
+}
+
+#[test]
+fn regression_final_pass_full_stdout_reports_w01_with_ack_and_no_ack() {
+    for no_ack in [false, true] {
+        let (mut simulator, mut rsp, copy, filled) = final_pass_pipe_guest();
+        if no_ack {
+            rsp.no_ack();
+        }
+        rsp.send(b"c");
+        assert_eq!(
+            rsp.receive_unacked(),
+            b"W01",
+            "blocked PASS reported success"
+        );
+        assert_eq!(simulator.output_pipe.as_ref().unwrap().pending(), filled);
+        if !no_ack {
+            simulator.assert_alive();
+            assert!(
+                copy.exists(),
+                "console failure skipped the terminal ACK wait"
+            );
+            rsp.write(b"-");
+            assert_eq!(rsp.receive_unacked(), b"W01", "NAK changed the exit status");
+            simulator.assert_alive();
+            rsp.write(b"+");
+        }
+        assert_eq!(
+            simulator.wait_with_timeout(Duration::from_secs(3)).code(),
+            Some(1)
+        );
+        assert!(simulator
+            .stderr()
+            .contains("GDB error: GDB console drain timed out"));
+        assert_ephemeral_disk_cleaned(&simulator, &copy);
+    }
+}
+
+#[test]
+fn regression_final_pass_full_stdout_sigterm_interrupts_console_drain() {
+    let (mut simulator, mut rsp, copy, filled) = final_pass_pipe_guest();
+    rsp.send(b"s");
+    // Do not read stdout to aid shutdown while final PASS output is pending.
+    rsp.quiet(Duration::from_millis(100));
+    assert_eq!(simulator.output_pipe.as_ref().unwrap().pending(), filled);
+    simulator.assert_alive();
+    simulator.sigterm();
+    assert_eq!(
+        simulator
+            .wait_with_timeout(Duration::from_millis(750))
+            .code(),
+        Some(128 + libc::SIGTERM)
+    );
+    assert_ephemeral_disk_cleaned(&simulator, &copy);
+}
+
+#[test]
+fn regression_final_pass_stdout_released_during_drain_is_lossless() {
+    let (mut simulator, mut rsp, copy, filled) = final_pass_pipe_guest();
+    rsp.send(b"s");
+    rsp.quiet(Duration::from_millis(100));
+    assert_eq!(simulator.output_pipe.as_ref().unwrap().pending(), filled);
+    assert_eq!(
+        simulator.output_pipe.as_mut().unwrap().read_bytes(filled),
+        vec![b'A'; filled]
+    );
+    assert_eq!(rsp.receive(), b"W00");
+    assert!(simulator
+        .wait_with_timeout(Duration::from_secs(3))
+        .success());
+    let pipe = simulator.output_pipe.as_mut().unwrap();
+    assert_eq!(pipe.read_bytes(5), b"PASS\n");
+    assert_eq!(pipe.pending(), 0, "duplicated final stdout");
+    assert_ephemeral_disk_cleaned(&simulator, &copy);
+}
+
+#[test]
+fn regression_final_pass_stdout_worker_error_reports_w01() {
+    let mut simulator = Simulator::spawn_with_output(0x40, true, &["--gdb", "0"], true);
+    let mut rsp = simulator.connect();
+    assert_stop(&rsp.command("s"), 5);
+    assert_stop(&rsp.command("s"), 5);
+    // Closing stdout's only reader makes final PASS fail asynchronously.
+    drop(simulator.output_pipe.take());
+    assert_eq!(rsp.command("s"), b"W01");
+    assert_eq!(simulator.wait().code(), Some(1));
+    assert!(simulator.stderr().contains("GDB error:"));
+}
+
+#[test]
+fn regression_cycle_limit_drains_pending_stdout_before_w01() {
+    let mut simulator =
+        Simulator::spawn_with_output(0x80, false, &["--gdb", "0", "--max-cycles", "1"], true);
+    let mut rsp = simulator.connect();
+    rsp.write_memory(BASE + 0x80, &0x0020_8023u32.to_le_bytes()); // sb x2,0(x1)
+    rsp.set_u32(1, 0x1000_0000);
+    rsp.set_u32(2, u32::from(b'A'));
+    let filled = simulator.output_pipe.as_mut().unwrap().prefill();
+    assert_eq!(rsp.command("c"), b"W01");
+    assert_eq!(
+        simulator.wait_with_timeout(Duration::from_secs(3)).code(),
+        Some(1)
+    );
+    assert_eq!(simulator.output_pipe.as_ref().unwrap().pending(), filled);
+    assert!(simulator.stderr().contains("TIMEOUT: exceeded 1 cycles"));
+    assert!(simulator
+        .stderr()
+        .contains("GDB error: GDB console drain timed out"));
+}
+
 fn terminal_reply_ack_round_trip(
     entry: u32,
     tohost: bool,
@@ -1569,6 +1862,25 @@ fn terminal_reply_ack_round_trip(
 #[test]
 fn regression_w00_waits_for_ack_and_retransmits_on_nak() {
     terminal_reply_ack_round_trip(0x40, true, &[], "c", b"W00");
+}
+
+#[test]
+fn regression_w00_sigterm_during_terminal_ack_wait_is_failure() {
+    let mut simulator = Simulator::start(0x40, true, &["--disk", "@disk"]);
+    let copy = ephemeral_copy(&simulator);
+    let mut rsp = simulator.connect();
+    rsp.send(b"c");
+    assert_eq!(rsp.receive_unacked(), b"W00");
+    assert_eq!(simulator.stdout(), "PASS\n");
+    simulator.assert_alive();
+    simulator.sigterm();
+    assert_eq!(
+        simulator
+            .wait_with_timeout(Duration::from_millis(750))
+            .code(),
+        Some(128 + libc::SIGTERM)
+    );
+    assert_ephemeral_disk_cleaned(&simulator, &copy);
 }
 
 #[test]

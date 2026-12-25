@@ -775,6 +775,7 @@ fn run(args: CliArgs) -> i32 {
         return gdb::run(
             &mut hart,
             &mut bus,
+            load_base,
             port,
             max_cycles,
             tohost_addr,

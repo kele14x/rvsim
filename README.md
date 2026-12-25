@@ -605,8 +605,9 @@ Debug memory uses physical addresses in M-mode or Bare mode, and the current
 Sv32 mappings in S/U mode. It ignores guest access permissions, PMP and A/D
 bits without modifying page-table flags. All translated addresses must refer
 to RAM: MMIO access is rejected to avoid device side effects. Entire writes
-are checked before any byte changes. Transfers are limited to 2048 bytes per
-request; GDB splits larger transfers.
+are checked before any byte changes. Hex reads are limited to 2048 bytes per
+request; binary writes may fill the advertised 4096-byte packet, including
+the command header.
 
 Paused time does not advance CPU/device counters or consume `--max-cycles`.
 Serial output uses a bounded 64 KiB queue. If the host stops reading stdout,

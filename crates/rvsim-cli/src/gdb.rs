@@ -15,7 +15,7 @@ use rvsim_mem::bus::Bus;
 use rvsim_mem::flat::FlatMemory;
 
 const PACKET_SIZE: usize = 0x1000;
-const MEMORY_LIMIT: usize = PACKET_SIZE / 2;
+const MEMORY_READ_LIMIT: usize = PACKET_SIZE / 2;
 const WIRE_LIMIT: usize = PACKET_SIZE * 2;
 const QUEUE_LIMIT: usize = 0x10000;
 const BREAKPOINT_LIMIT: usize = 1024;
@@ -226,7 +226,7 @@ fn memory_request(bytes: &[u8]) -> DebugResult<(u32, usize)> {
     let (addr, len) = split(bytes, b',')?;
     let addr = address(addr)?;
     let len = usize::try_from(number(len)?).map_err(|_| ())?;
-    if len > MEMORY_LIMIT || u64::from(addr) + len as u64 > 1u64 << 32 {
+    if len > PACKET_SIZE || u64::from(addr) + len as u64 > 1u64 << 32 {
         return Err(());
     }
     Ok((addr, len))
@@ -514,6 +514,33 @@ impl Connection {
         }
     }
 
+    fn finish(
+        &mut self,
+        code: io::Result<i32>,
+        output: &ConsoleOutput,
+        exit_signal: &AtomicI32,
+    ) -> io::Result<i32> {
+        // Console errors, including a racing PASS enqueue failure, must precede the exit reply.
+        let result = code.and_then(|code| output.drain(exit_signal).map(|()| code));
+        if let Some(code) = interrupted(exit_signal) {
+            return Ok(code);
+        }
+        self.send(
+            if matches!(result, Ok(0)) {
+                b"W00"
+            } else {
+                b"W01"
+            },
+            false,
+        )?;
+        self.drain(exit_signal)?;
+        // A signal during the terminal ACK wait must not turn into guest success.
+        match interrupted(exit_signal) {
+            Some(code) => Ok(code),
+            None => result,
+        }
+    }
+
     fn drain(&mut self, exit_signal: &AtomicI32) -> io::Result<()> {
         let deadline = Instant::now() + DRAIN_LIMIT;
         loop {
@@ -600,7 +627,7 @@ fn memory_plan(
     addr: u32,
     len: usize,
 ) -> DebugResult<Vec<(u32, usize)>> {
-    if len > MEMORY_LIMIT || u64::from(addr) + len as u64 > 1u64 << 32 {
+    if len > PACKET_SIZE || u64::from(addr) + len as u64 > 1u64 << 32 {
         return Err(());
     }
     let mut plan = Vec::new();
@@ -624,6 +651,10 @@ fn memory_plan(
 }
 
 fn read_memory(hart: &Hart, ram: &FlatMemory, addr: u32, len: usize) -> DebugResult<Vec<u8>> {
+    // Reads are hex-encoded in the reply; binary writes use the full packet bound.
+    if len > MEMORY_READ_LIMIT {
+        return Err(());
+    }
     let plan = memory_plan(hart, ram, addr, len)?;
     let mut result = Vec::with_capacity(len);
     for (pa, count) in plan {
@@ -753,6 +784,8 @@ struct Debugger {
     stop: &'static [u8],
     breakpoints: BTreeSet<(u8, u32, u32)>,
     xml: Vec<u8>,
+    // ELF relocation is fixed at load time, independent of entry and current PC.
+    load_base: u32,
 }
 
 fn thread_id(bytes: &[u8]) -> bool {
@@ -760,12 +793,13 @@ fn thread_id(bytes: &[u8]) -> bool {
 }
 
 impl Debugger {
-    fn new() -> Self {
+    fn new(load_base: u32) -> Self {
         Self {
             mode: Mode::Stopped,
             stop: b"S05",
             breakpoints: BTreeSet::new(),
             xml: target_xml(),
+            load_base,
         }
     }
 
@@ -818,7 +852,10 @@ impl Debugger {
             b"qfThreadInfo" => return reply(b"m1"),
             b"qsThreadInfo" => return reply(b"l"),
             b"qAttached" | b"qAttached:1" => return reply(b"1"),
-            b"qOffsets" => return reply(b"Text=0;Data=0;Bss=0"),
+            b"qOffsets" => {
+                let base = self.load_base;
+                return reply(format!("Text={base:x};Data={base:x};Bss={base:x}").as_bytes());
+            }
             b"qSymbol::" => return reply(b"OK"),
             b"vCont?" => return reply(b"vCont;c;s"),
             b"D" | b"D;1" => return Ok(Command::Detach),
@@ -1044,9 +1081,11 @@ fn detached(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "keep ELF load state explicit")]
 fn session(
     hart: &mut Hart,
     bus: &mut Bus,
+    load_base: u32,
     stream: TcpStream,
     max_cycles: u64,
     tohost: Option<u32>,
@@ -1054,7 +1093,7 @@ fn session(
     output: &ConsoleOutput,
 ) -> io::Result<i32> {
     let mut connection = Connection::new(stream)?;
-    let mut debugger = Debugger::new();
+    let mut debugger = Debugger::new(load_base);
     let mut cycles = 0;
     loop {
         if let Some(code) = interrupted(exit_signal) {
@@ -1117,10 +1156,8 @@ fn session(
                 return Ok(code);
             }
             if cycles >= max_cycles {
-                completion(hart, bus, cycles, max_cycles, None, output)?;
-                connection.send(b"W01", false)?;
-                connection.drain(exit_signal)?;
-                return output.finish(1, exit_signal);
+                let code = completion(hart, bus, cycles, max_cycles, None, output).map(|_| 1);
+                return connection.finish(code, output, exit_signal);
             }
             if debugger.before_step(hart, bus) {
                 debugger.stopped(b"S05");
@@ -1132,10 +1169,10 @@ fn session(
                 break;
             }
             step(hart, bus, &mut cycles);
-            if let Some(code) = completion(hart, bus, cycles, max_cycles, tohost, output)? {
-                connection.send(if code == 0 { b"W00" } else { b"W01" }, false)?;
-                connection.drain(exit_signal)?;
-                return output.finish(code, exit_signal);
+            match completion(hart, bus, cycles, max_cycles, tohost, output) {
+                Ok(Some(code)) => return connection.finish(Ok(code), output, exit_signal),
+                Err(error) => return connection.finish(Err(error), output, exit_signal),
+                Ok(None) => {}
             }
             if debugger.mode == Mode::Step {
                 debugger.stopped(b"S05");
@@ -1147,9 +1184,11 @@ fn session(
 }
 
 // The caller owns signal, terminal and disk cleanup guards.
+#[expect(clippy::too_many_arguments, reason = "keep ELF load state explicit")]
 pub fn run(
     hart: &mut Hart,
     bus: &mut Bus,
+    load_base: u32,
     port: u16,
     max_cycles: u64,
     tohost: Option<u32>,
@@ -1171,7 +1210,16 @@ pub fn run(
             match listener.accept() {
                 Ok((stream, _)) => {
                     drop(listener);
-                    return session(hart, bus, stream, max_cycles, tohost, exit_signal, output);
+                    return session(
+                        hart,
+                        bus,
+                        load_base,
+                        stream,
+                        max_cycles,
+                        tohost,
+                        exit_signal,
+                        output,
+                    );
                 }
                 Err(error)
                     if matches!(
@@ -1287,9 +1335,11 @@ mod tests {
             assert_eq!(number(bytes), Err(()));
         }
         assert_eq!(memory_request(b"ffffffff,1"), Ok((u32::MAX, 1)));
+        assert_eq!(memory_request(b"80000000,801"), Ok((BASE, 2049)));
+        assert_eq!(memory_request(b"80000000,1000"), Ok((BASE, PACKET_SIZE)));
         for request in [
             b"ffffffff,2".as_slice(),
-            b"80000000,801",
+            b"80000000,1001",
             b"100000000,0",
             b"0,ffffffffffffffff",
             b"1,1,1",
@@ -1298,6 +1348,57 @@ mod tests {
         }
         assert_eq!(unhex(b"01zz"), Err(()));
         assert_eq!(unhex(b"001"), Err(()));
+    }
+
+    #[test]
+    fn binary_memory_writes_use_full_packet_size_but_reads_stay_bounded() {
+        let mut hart = Hart::new(BASE);
+        let mut ram = FlatMemory::new(0x8000, BASE);
+        let mut debugger = Debugger::new(0);
+        let addr = BASE + 0x1000;
+        let header_len = format!("X{addr:x},801:").len();
+        let max_len = PACKET_SIZE - header_len;
+        for len in [2048, 2049, max_len] {
+            for pattern in [b"A".as_slice(), b"$#}*", b"$#}*\x00\x03\xff\x80"] {
+                let bytes: Vec<_> = pattern.iter().copied().cycle().take(len).collect();
+                let mut packet = format!("X{addr:x},{len:x}:").into_bytes();
+                packet.extend_from_slice(&bytes);
+                assert_eq!(packet.len(), header_len + len);
+                let mut rx = Receiver::default();
+                assert_eq!(
+                    rx.feed(&frame(&packet)),
+                    vec![Event::Packet(packet.clone())]
+                );
+                assert_eq!(
+                    response(debugger.command(&packet, &mut hart, &mut ram)),
+                    b"OK"
+                );
+                assert_eq!(ram.slice(addr, len).unwrap(), bytes);
+                for (index, chunk) in bytes.chunks(PACKET_SIZE / 2).enumerate() {
+                    let request = format!(
+                        "m{:x},{:x}",
+                        addr + (index * (PACKET_SIZE / 2)) as u32,
+                        chunk.len()
+                    );
+                    let reply = response(debugger.command(request.as_bytes(), &mut hart, &mut ram));
+                    assert_eq!(reply, hex(chunk));
+                    assert!(reply.len() <= PACKET_SIZE);
+                }
+            }
+        }
+        assert_eq!(
+            response(debugger.command(b"m80001000,801", &mut hart, &mut ram)),
+            b"E01"
+        );
+        let stable = ram.slice(addr, max_len).unwrap().to_vec();
+        for pattern in [b"A".as_slice(), b"$#}*"] {
+            let mut packet = format!("X{addr:x},{:x}:", max_len + 1).into_bytes();
+            packet.extend(pattern.iter().copied().cycle().take(max_len + 1));
+            assert_eq!(packet.len(), PACKET_SIZE + 1);
+            let mut rx = Receiver::default();
+            assert_eq!(rx.feed(&frame(&packet)), vec![Event::BadPacket]);
+            assert_eq!(ram.slice(addr, max_len).unwrap(), stable);
+        }
     }
 
     #[test]
@@ -1378,10 +1479,48 @@ mod tests {
     }
 
     #[test]
+    fn large_memory_writes_preflight_all_mappings_and_ram() {
+        let (mut hart, mut ram) = vm();
+        let addr = 0x4000_0800;
+        let bytes = vec![b'A'; 2049];
+        ram.load(BASE + 0x2800, &[0x5a; 2048]).unwrap();
+        hart.reservation = Some(BASE + 0x2800);
+        // The last byte is on a missing page, then on a page mapped to MMIO.
+        for pte in [0, (0x1000_0000 >> 12) << 10 | 3] {
+            ram.write32(BASE + 0x1004, pte).unwrap();
+            assert_eq!(write_memory(&mut hart, &mut ram, addr, &bytes), Err(()));
+            assert_eq!(ram.slice(BASE + 0x2800, 2048).unwrap(), &[0x5a; 2048]);
+            assert_eq!(hart.reservation, Some(BASE + 0x2800));
+        }
+        ram.write32(BASE + 0x1004, ((BASE + 0x5000) >> 12) << 10 | 3)
+            .unwrap();
+        write_memory(&mut hart, &mut ram, addr, &bytes).unwrap();
+        assert_eq!(ram.slice(BASE + 0x2800, 2048).unwrap(), &[b'A'; 2048]);
+        assert_eq!(ram.read8(BASE + 0x5000), Ok(b'A'));
+        assert_eq!(hart.reservation, None);
+
+        hart.priv_mode = PRIV_M;
+        hart.reservation = Some(BASE + 0x7800);
+        ram.load(BASE + 0x7800, &[0x5a; 2048]).unwrap();
+        for (addr, len) in [
+            (BASE + 0x7800, 2049), // One byte beyond RAM.
+            (BASE + 0x7800, PACKET_SIZE + 1),
+            (u32::MAX - 2047, 2049), // Address overflow.
+        ] {
+            assert_eq!(
+                write_memory(&mut hart, &mut ram, addr, &vec![b'A'; len]),
+                Err(())
+            );
+            assert_eq!(ram.slice(BASE + 0x7800, 2048).unwrap(), &[0x5a; 2048]);
+            assert_eq!(hart.reservation, Some(BASE + 0x7800));
+        }
+    }
+
+    #[test]
     fn register_roundtrip_and_malformed_writes_are_atomic() {
         let mut hart = Hart::new(BASE);
         let mut ram = FlatMemory::new(32, BASE);
-        let mut debugger = Debugger::new();
+        let mut debugger = Debugger::new(0);
         assert_eq!(
             response(debugger.command(b"P0=ffffffff", &mut hart, &mut ram)),
             b"OK"
@@ -1427,10 +1566,34 @@ mod tests {
     }
 
     #[test]
+    fn q_offsets_use_load_base_independently_of_pc() {
+        for load_base in [0, BASE, 0x8123_4000, u32::MAX] {
+            let mut hart = Hart::new(BASE + 0x40);
+            let mut ram = FlatMemory::new(32, BASE);
+            let mut debugger = Debugger::new(load_base);
+            let expected = format!("Text={load_base:x};Data={load_base:x};Bss={load_base:x}");
+            for pc in [BASE + 0x40, BASE + 0x44, BASE + 0x80] {
+                let packet = format!("P20={}", String::from_utf8(hex(&pc.to_le_bytes())).unwrap());
+                assert_eq!(
+                    response(debugger.command(packet.as_bytes(), &mut hart, &mut ram)),
+                    b"OK"
+                );
+                assert_eq!(
+                    response(debugger.command(b"qOffsets", &mut hart, &mut ram)),
+                    expected.as_bytes()
+                );
+                assert_eq!(hart.pc, pc);
+                assert_eq!(hart.cycle, 0);
+                assert_eq!(ram.slice(BASE, 32).unwrap(), &[0; 32]);
+            }
+        }
+    }
+
+    #[test]
     fn handshake_xml_and_resume_parsing() {
         let mut hart = Hart::new(BASE);
         let mut ram = FlatMemory::new(32, BASE);
-        let mut debugger = Debugger::new();
+        let mut debugger = Debugger::new(0);
         for (packet, expected) in [
             (b"qC".as_slice(), b"QC1".as_slice()),
             (b"Hg0", b"OK"),
@@ -1502,7 +1665,7 @@ mod tests {
         bus.ram
             .load(BASE + 2, &0x0010_0093u32.to_le_bytes())
             .unwrap();
-        let mut debugger = Debugger::new();
+        let mut debugger = Debugger::new(0);
         assert_eq!(
             response(debugger.command(b"Z0,80000002,4", &mut hart, &mut bus.ram)),
             b"OK"
