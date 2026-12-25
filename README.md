@@ -2,6 +2,8 @@
 
 A **R**ISC-**V** **sim**ulator (RV32GC + Sv32 MMU) in Rust that boots Linux.
 
+See [TOOLS.md](TOOLS.md) for a quick reference to build, host and development tools.
+
 ## Toolchain
 
 All guest builds use one GNU RISC-V Linux/glibc toolchain from the
@@ -20,10 +22,10 @@ Choose the build environment for your host:
 
 | Host | Recommended guest-build environment |
 | --- | --- |
-| Linux x86-64 or ARM64 | Docker below for a pinned environment, or [native Linux tools](#native-linux-tools) for lower overhead. |
-| macOS Intel | Docker Desktop or OrbStack, using `linux/amd64`. |
-| macOS Apple Silicon | Docker Desktop or OrbStack, using `linux/arm64`; `linux/amd64` also works with emulation. |
-| Windows x86-64 or ARM64 | Docker Desktop in Linux-container mode with WSL 2 integration, using the matching architecture. Run the commands below in WSL Bash, not PowerShell. Native tools inside WSL are another option. |
+| Linux x86-64 | Docker below for a prepared environment, or [native Linux tools](#native-linux-tools) for lower overhead. |
+| Linux ARM64 | Docker below using `linux/amd64`, with x86-64 emulation enabled. |
+| macOS Intel or Apple Silicon | Docker Desktop or OrbStack, using `linux/amd64`; Apple Silicon uses emulation. |
+| Windows x86-64 or ARM64 | Docker Desktop in Linux-container mode with WSL 2 integration, using `linux/amd64`; ARM64 requires emulation. Run the commands below in WSL Bash, not PowerShell. Native tools inside x86-64 WSL are another option. |
 
 Rust/Cargo stays on the machine running the simulator; it is not included in
 this guest-builder image. macOS and Windows do not need a native RISC-V C
@@ -32,49 +34,40 @@ and start in the repository root.
 
 ### Docker toolchain image
 
-[Dockerfile](Dockerfile) pins:
+[Dockerfile](Dockerfile) uses:
 
-- Ubuntu `24.04` by its multi-architecture image digest, plus Alpine `3.23.0`
-  by digest solely to bootstrap CA certificates for the HTTPS package service.
-- Ubuntu packages to snapshot `20261224T000000Z` for both architectures.
-- GNU toolchain release `2026.12.24` (GCC `16.1.0`): x86-64 downloads
-  `riscv32-glibc-ubuntu-24.04-gcc.tar.xz` and verifies SHA-256
-  `52eca0edb858be40ddc4ef7f68c74f59225637317b5685614f092163c1dce808`;
-  ARM64 builds source revision `a25d14f4d45301e2878a49541cdfa573ea99de3d`
-  and its pinned submodules for `rv32gc` / `ilp32d`.
+- The current Ubuntu `24.04` image, without a digest pin.
+- Ubuntu's default live APT repositories, including `ca-certificates` in the
+  package installation; no Alpine image or snapshot setup is needed.
+- Pinned GNU toolchain release `2026.12.24` (GCC `16.1.0`): downloads the prebuilt
+  x86-64 `riscv32-glibc-ubuntu-24.04-gcc.tar.xz` and verifies SHA-256
+  `52eca0edb858be40ddc4ef7f68c74f59225637317b5685614f092163c1dce808`.
 
-Both images provide GCC, binutils, GDB, the RV32 glibc sysroot, and host tools
+The image provides GCC, binutils, GDB, the RV32 glibc sysroot, and host tools
 for ISA tests, OpenSBI, Linux, BusyBox, device trees and ext4 fixtures. The image
-build checks the compiler target and links a static RV32 glibc program. These
-pins freeze the inputs, not a guarantee of byte-identical image output; update
-the pins together to pick up security fixes. Ubuntu snapshots are retained for
-at least two years, so older pins may eventually need refreshing.
+build checks the compiler target and links a static RV32 glibc program. Ubuntu
+and APT packages can change between builds; the RISC-V toolchain stays pinned.
+Update its release and checksum together when upgrading the compiler.
 
-#### Build for x86-64 or ARM64
+#### Build the prebuilt-toolchain image
 
-Select one pair matching the **container host**, not the RV32 guest:
+Use `linux/amd64` on every host; the compiler produces RV32 guest binaries:
 
 ```bash
-# Intel/AMD Linux, Intel Mac, or x86-64 Windows/WSL:
 PLATFORM=linux/amd64
 IMAGE=rvsim-toolchain:2026.12.24-amd64
 
-# Alternatively, ARM64 Linux, Apple Silicon, or ARM64 Windows/WSL:
-# PLATFORM=linux/arm64
-# IMAGE=rvsim-toolchain:2026.12.24-arm64
-
-docker buildx build --load --platform "$PLATFORM" --tag "$IMAGE" - < Dockerfile
+docker buildx build --pull --load --platform "$PLATFORM" --tag "$IMAGE" - < Dockerfile
 ```
 
+`--pull` checks for the latest Ubuntu 24.04 image. Add `--no-cache` when you
+also want to refresh APT packages instead of reusing cached installation layers.
 Passing the Dockerfile on stdin avoids sending the checkout, submodules or
-host build outputs as a Docker build context. ARM64 compiles the toolchain
-from source because upstream only publishes x86-64 binaries; allow substantial
-time, several GB of RAM and tens of GB of free Docker disk space. It defaults
-to four build jobs; append `--build-arg TOOLCHAIN_JOBS=2` before `-` on a
-memory-constrained machine. Building for the other architecture requires
-emulation support and is slower, especially the ARM64 source build. Docker
-Desktop and OrbStack normally provide emulation; on Linux, prefer a native
-builder for each architecture.
+host build outputs as a Docker build context. The image only supports
+`linux/amd64` and never compiles the toolchain from source. ARM64 hosts run
+the image with x86-64 emulation, which can make guest builds slower. Docker
+Desktop and OrbStack normally provide emulation; ARM64 Linux needs an
+emulation-enabled Docker builder.
 
 #### Build guests on a Linux filesystem
 
@@ -165,8 +158,8 @@ sudo apt install build-essential ca-certificates git python3 flex bison bc gawk 
 
 For x86-64 Linux, use upstream release `2026.12.24`'s
 `riscv32-glibc-ubuntu-24.04-gcc.tar.xz`, not the `elf` or `llvm` archive.
-These Ubuntu 24.04 binaries require compatible host libraries; on other Linux
-distributions, use Docker or build from source. Verify the SHA-256 above before
+These Ubuntu 24.04 binaries require compatible host libraries; use Docker on
+incompatible distributions or ARM64 hosts. Verify the SHA-256 above before
 extracting into an empty directory, then add the extracted `riscv/bin` to `PATH`:
 
 ```bash
@@ -176,24 +169,7 @@ export CROSS_COMPILE=riscv32-unknown-linux-gnu-
 "${CROSS_COMPILE}gcc" -print-sysroot
 ```
 
-For ARM64 Linux, or to build on another compatible Linux distribution, install
-the toolchain prerequisites from the upstream README (the Dockerfile lists
-those used on Ubuntu), then build the same pinned source revision:
-
-```bash
-git clone https://github.com/riscv-collab/riscv-gnu-toolchain.git
-cd riscv-gnu-toolchain
-git checkout --detach a25d14f4d45301e2878a49541cdfa573ea99de3d
-./configure --prefix="$HOME/opt/riscv" --with-arch=rv32gc --with-abi=ilp32d \
-    --with-languages=c,c++
-make -j4 linux
-export PATH="$HOME/opt/riscv/bin:$PATH"
-export CROSS_COMPILE=riscv32-unknown-linux-gnu-
-```
-
-Submodules are fetched at the revisions pinned by that commit on demand; do
-not use `git submodule update --remote`. Adjust build parallelism for available
-memory. Install Rust/Cargo separately to build and run the simulator.
+Install Rust/Cargo separately to build and run the simulator.
 
 ## Run ISA Tests
 
