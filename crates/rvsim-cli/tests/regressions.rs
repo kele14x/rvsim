@@ -165,11 +165,6 @@ fn disk_modes_require_explicit_exclusive_arguments_and_valid_existing_images() {
         vec!["--disk-rw", disk_path, "--disk", disk_path],
         vec!["--disk-rw", disk_path, "--disk-rw", disk_path],
         vec!["--disk-ro", disk_path, "--disk-ro", disk_path],
-        vec!["--disk-rw", disk_path, "--linux-smoke", "1"],
-        vec!["--disk", disk_path, "--linux-smoke", "1"],
-        vec!["--disk", disk_path, "--storage-smoke", "1"],
-        vec!["--disk-rw", disk_path, "--storage-smoke", "1"],
-        vec!["--disk", disk_path, "--rootfs-smoke", "1"],
     ] {
         let output = simulator(&firmware).args(&arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
@@ -340,303 +335,364 @@ fn raw_payload_uses_companion_elf_symbols_without_loading_it() {
     );
 }
 
+fn smoke_harness(directory: &TestDirectory, mode: &str, firmware: &Path) -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let kernel = directory.write("Image", &[]);
+    let dtb = directory.write("guest.dtb", &[]);
+    let disk = directory.write("disk.raw", &[0x5a; 512]);
+    let mut command = Command::new("python3");
+    command
+        .arg("-I")
+        .arg(root.join("tests/initramfs/smoke.py"))
+        .args(["--mode", mode, "--timeout", "0.5", "--firmware"])
+        .arg(firmware)
+        .arg("--kernel")
+        .arg(kernel)
+        .arg("--dtb")
+        .arg(dtb)
+        .arg("--log")
+        .arg(directory.0.join("smoke.log"));
+    if mode != "linux" {
+        command.arg("--disk").arg(disk);
+    }
+    command
+}
+
 #[test]
-fn linux_smoke_requires_a_complete_marker_line_and_reports_steps() {
+fn smoke_options_are_not_part_of_the_simulator_cli() {
     let directory = TestDirectory::new();
-    for (line, expected_steps) in [
-        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), Some(101)),
-        (b"RVSIM_LINUX_BOOT_OK\r\n".as_slice(), Some(106)),
-        (b"RVSIM_LINUX_BOOT_OK extra\n".as_slice(), None),
-        (b"RVSIM_LINUX_BOOT_OK".as_slice(), None),
+    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, false, false));
+    let help = Command::new(env!("CARGO_BIN_EXE_rvsim-cli"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    for option in ["--linux-smoke", "--storage-smoke", "--rootfs-smoke"] {
+        assert!(!String::from_utf8_lossy(&help.stderr).contains(option));
+        let output = simulator(&firmware).args([option, "1"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("unknown flag: {option}"))
+        );
+    }
+}
+
+#[test]
+fn smoke_harness_checks_complete_uart_lines_for_each_mode_and_preserves_disks() {
+    let directory = TestDirectory::new();
+    for (mode, marker, failure, label) in [
+        ("linux", "RVSIM_LINUX_BOOT_OK", None, "Linux /init"),
+        (
+            "storage",
+            "RVSIM_STORAGE_OK",
+            Some("RVSIM_STORAGE_FAIL"),
+            "Linux /dev/vda verification",
+        ),
+        (
+            "rootfs",
+            "RVSIM_ROOTFS_OK",
+            Some("RVSIM_ROOTFS_FAIL"),
+            "Linux disk-root /sbin/init",
+        ),
     ] {
-        let mut firmware = elf32(0x80000000, false, false, false);
-        for (index, instruction) in [
-            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
-            0xff1ff06f, 0x0000006f,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            put32(&mut firmware, 0x100 + index * 4, instruction);
+        let mut cases = vec![
+            (format!("{marker}\n"), true, false),
+            (format!("{marker}\r\n"), true, false),
+            (format!("{marker} extra\n"), false, false),
+            (marker.to_string(), false, false),
+            (format!("prefix {marker}\n"), false, false),
+            ("RVSIM_OTHER_OK\n".to_string(), false, false),
+        ];
+        if let Some(failure) = failure {
+            cases.extend([
+                (format!("{failure} stage=3\n"), false, true),
+                (format!("{failure}\r\n"), false, true),
+                (format!("{failure}X\n"), false, false),
+            ]);
         }
-        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
-        let path = directory.write("console.elf", &firmware);
-        let output = simulator(&path)
-            .args(["--linux-smoke", "5", "--max-cycles", "160"])
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, line);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(steps) = expected_steps {
-            assert!(output.status.success(), "{stderr}");
-            assert!(stderr.contains(&format!("reached after {steps} steps in ")));
-        } else {
-            assert_eq!(output.status.code(), Some(1));
-            assert!(stderr.contains("TIMEOUT: exceeded 160 cycles"), "{stderr}");
+        for (line, pass, failed) in cases {
+            let mut firmware = elf32(0x80000000, false, false, false);
+            for (index, instruction) in [
+                0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
+                0xff1ff06f, 0x0000006f,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put32(&mut firmware, 0x100 + index * 4, instruction);
+            }
+            firmware[0x124..0x124 + line.len()].copy_from_slice(line.as_bytes());
+            let path = directory.write("console.elf", &firmware);
+            let output = smoke_harness(&directory, mode, &path)
+                .args(["--", env!("CARGO_BIN_EXE_rvsim-cli")])
+                .output()
+                .unwrap();
+            let saved = fs::read_to_string(directory.0.join("smoke.log")).unwrap();
+            assert_eq!(
+                output.status.success(),
+                pass,
+                "{mode}: {line:?}: {saved}: {output:?}"
+            );
+            assert!(saved.contains(&line), "{saved}");
+            assert!(
+                saved.contains(&if pass {
+                    format!("PASS: {label} reached in ")
+                } else if failed {
+                    format!("FAIL: {label} failed: ")
+                } else {
+                    format!("TIMEOUT: {label} marker not reached within 0.5 s")
+                }),
+                "{saved}"
+            );
+            if mode != "linux" {
+                assert!(saved.contains("PASS: backing image SHA-256 unchanged:"));
+            }
+            assert_eq!(fs::read(directory.0.join("disk.raw")).unwrap(), [0x5a; 512]);
         }
     }
 }
 
 #[test]
-fn linux_smoke_times_out_even_if_tohost_indicates_success() {
+fn smoke_harness_does_not_accept_tohost_success_in_place_of_uart_markers() {
     let directory = TestDirectory::new();
     let path = directory.write("tohost.elf", &elf32(0x80000000, false, true, true));
-    let output = simulator(&path)
-        .args(["--linux-smoke", "1", "--max-cycles", "1000000000"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("TIMEOUT: Linux /init marker not reached within 1 s"),
-        "{stderr}"
+    for mode in ["linux", "storage", "rootfs"] {
+        let output = smoke_harness(&directory, mode, &path)
+            .args(["--", env!("CARGO_BIN_EXE_rvsim-cli")])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let saved = fs::read_to_string(directory.0.join("smoke.log")).unwrap();
+        assert!(saved.contains("PASS\n"), "{saved}");
+        assert!(saved.contains("Simulator exited before RVSIM_"), "{saved}");
+    }
+}
+
+#[test]
+fn smoke_harness_handles_chunking_deadlines_stderr_and_process_cleanup() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("firmware.elf", b"guest artifact");
+    let script = directory.write(
+        "fake-simulator.py",
+        br#"import os
+from pathlib import Path
+import signal
+import sys
+import time
+Path(os.environ['TEST_PID']).write_text(str(os.getpid()))
+case = os.environ['TEST_CASE']
+if case == 'chunked':
+    os.write(1, b'RVSIM_STOR')
+    time.sleep(0.02)
+    os.write(1, b'AGE_OK\r\n')
+elif case == 'stderr':
+    os.write(2, b'RVSIM_STORAGE_OK\n')
+elif case == 'late':
+    time.sleep(0.8)
+    os.write(1, b'RVSIM_STORAGE_OK\n')
+elif case == 'oversized':
+    os.write(1, b'x' * 10000 + b'RVSIM_STORAGE_OK\n')
+elif case == 'long-failure':
+    os.write(1, b'RVSIM_STORAGE_FAIL ' + b'x' * 10000 + b'\nRVSIM_STORAGE_OK\n')
+elif case == 'exit':
+    sys.exit(1)
+elif case == 'flood':
+    while True:
+        os.write(2, b'x' * 4096)
+        time.sleep(0.001)
+elif case == 'group':
+    descendant = os.fork()
+    if descendant == 0:
+        signal.pause()
+        sys.exit(0)
+    Path(os.environ['TEST_DESCENDANT']).write_text(str(descendant))
+    def cleanup(*_):
+        os.waitpid(descendant, 0)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, cleanup)
+    os.write(1, b'RVSIM_STORAGE_OK\n')
+signal.pause()
+"#,
     );
-}
-
-#[test]
-fn storage_smoke_requires_its_own_complete_marker_and_preserves_disk() {
-    let directory = TestDirectory::new();
-    let disk = directory.write("disk.raw", &[0x5a; 512]);
-    for (line, pass) in [
-        (b"RVSIM_STORAGE_OK\n".as_slice(), true),
-        (b"RVSIM_STORAGE_OK\r\n".as_slice(), true),
-        (b"RVSIM_STORAGE_OK extra\n".as_slice(), false),
-        (b"RVSIM_STORAGE_OK".as_slice(), false),
-        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), false),
-        (b"RVSIM_STORAGE_FAIL stage=4\n".as_slice(), false),
-        (b"RVSIM_STORAGE_FAIL\r\n".as_slice(), false),
+    for (case, pass, expected) in [
+        (
+            "chunked",
+            true,
+            "PASS: Linux /dev/vda verification reached in",
+        ),
+        (
+            "group",
+            true,
+            "PASS: Linux /dev/vda verification reached in",
+        ),
+        ("stderr", false, "TIMEOUT:"),
+        ("late", false, "TIMEOUT:"),
+        ("oversized", false, "TIMEOUT:"),
+        (
+            "long-failure",
+            false,
+            "FAIL: Linux /dev/vda verification failed:",
+        ),
+        ("exit", false, "Simulator exited unexpectedly: 1"),
+        ("flood", false, "TIMEOUT:"),
     ] {
-        let mut firmware = elf32(0x80000000, false, false, false);
-        for (index, instruction) in [
-            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
-            0xff1ff06f, 0x0000006f,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            put32(&mut firmware, 0x100 + index * 4, instruction);
-        }
-        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
-        let path = directory.write("console.elf", &firmware);
-        let output = simulator(&path)
-            .args(["--storage-smoke", "5", "--max-cycles", "160", "--disk-ro"])
-            .arg(&disk)
+        let pid_file = directory.0.join("pid.txt");
+        let descendant_file = directory.0.join("descendant.txt");
+        let start = Instant::now();
+        let output = smoke_harness(&directory, "storage", &firmware)
+            .args(["--", "python3", "-I"])
+            .arg(&script)
+            .env("TEST_CASE", case)
+            .env("TEST_PID", &pid_file)
+            .env("TEST_DESCENDANT", &descendant_file)
+            .env("RVSIM_TRACE", "1")
             .output()
             .unwrap();
-        assert_eq!(output.stdout, line);
-        assert_eq!(
-            output.status.success(),
-            pass,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if pass {
-            assert!(String::from_utf8_lossy(&output.stderr)
-                .contains("PASS: Linux /dev/vda verification reached after "));
-        } else if line.starts_with(b"RVSIM_STORAGE_FAIL") {
-            assert!(String::from_utf8_lossy(&output.stderr)
-                .contains("FAIL: Linux /dev/vda verification failed after "));
-        }
-        assert_eq!(fs::read(&disk).unwrap(), [0x5a; 512]);
-    }
-}
-
-#[test]
-fn storage_smoke_rejects_invalid_arguments_images_and_times_out() {
-    let directory = TestDirectory::new();
-    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, true, true));
-    for args in [
-        vec!["--disk"],
-        vec!["--storage-smoke", "0"],
-        vec!["--storage-smoke", "1"],
-        vec!["--storage-smoke", "1", "--linux-smoke", "1"],
-    ] {
-        let output = simulator(&firmware).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-    }
-    for name in ["empty.raw", "short.raw", "missing.raw"] {
-        let disk = if name == "missing.raw" {
-            directory.0.join(name)
-        } else {
-            directory.write(name, if name == "empty.raw" { &[] } else { &[1] })
-        };
-        let output = simulator(&firmware)
-            .arg("--disk-ro")
-            .arg(disk)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to open read-only disk"));
-    }
-    let disk = directory.write("valid.raw", &[0; 512]);
-    let output = simulator(&firmware)
-        .args([
-            "--storage-smoke",
-            "1",
-            "--max-cycles",
-            "1000000000",
-            "--disk-ro",
-        ])
-        .arg(&disk)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("TIMEOUT: Linux /dev/vda verification marker not reached within 1 s"));
-}
-
-#[test]
-fn rootfs_smoke_requires_its_own_complete_marker() {
-    let directory = TestDirectory::new();
-    let disk = directory.write("rootfs.raw", &[0x5a; 512]);
-    for (line, pass, failed) in [
-        (b"RVSIM_ROOTFS_OK\n".as_slice(), true, false),
-        (b"RVSIM_ROOTFS_OK\r\n".as_slice(), true, false),
-        (b"RVSIM_ROOTFS_OK extra\n".as_slice(), false, false),
-        (b"RVSIM_ROOTFS_OK".as_slice(), false, false),
-        (b"prefix RVSIM_ROOTFS_OK\n".as_slice(), false, false),
-        (b"RVSIM_STORAGE_OK\n".as_slice(), false, false),
-        (b"RVSIM_LINUX_BOOT_OK\n".as_slice(), false, false),
-        (b"RVSIM_ROOTFS_FAIL stage=3\n".as_slice(), false, true),
-        (b"RVSIM_ROOTFS_FAIL\r\n".as_slice(), false, true),
-        (b"RVSIM_ROOTFS_FAILX\n".as_slice(), false, false),
-        (b"RVSIM_STORAGE_FAIL stage=3\n".as_slice(), false, false),
-    ] {
-        let mut firmware = elf32(0x80000000, false, false, false);
-        for (index, instruction) in [
-            0x100002b7, 0x00000317, 0x02030313, 0x00034383, 0x00038863, 0x00728023, 0x00130313,
-            0xff1ff06f, 0x0000006f,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            put32(&mut firmware, 0x100 + index * 4, instruction);
-        }
-        firmware[0x124..0x124 + line.len()].copy_from_slice(line);
-        let path = directory.write("console.elf", &firmware);
-        let output = simulator(&path)
-            .args(["--rootfs-smoke", "5", "--max-cycles", "192", "--disk-ro"])
-            .arg(&disk)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.stdout, line);
-        assert_eq!(output.status.success(), pass, "{stderr}");
-        assert!(
-            stderr.contains(if pass {
-                "PASS: Linux disk-root /sbin/init reached after "
-            } else if failed {
-                "FAIL: Linux disk-root /sbin/init failed after "
-            } else {
-                "TIMEOUT: exceeded 192 cycles"
-            }),
-            "{stderr}"
-        );
-        assert_eq!(fs::read(&disk).unwrap(), [0x5a; 512]);
-    }
-}
-
-#[test]
-fn rootfs_smoke_rejects_invalid_arguments_and_ignores_tohost() {
-    let directory = TestDirectory::new();
-    let firmware = directory.write("loop.elf", &elf32(0x80000000, false, true, true));
-    for args in [
-        vec!["--rootfs-smoke"],
-        vec!["--rootfs-smoke", "0"],
-        vec!["--rootfs-smoke", "-1"],
-        vec!["--rootfs-smoke", "invalid"],
-        vec!["--rootfs-smoke", "1"],
-        vec!["--rootfs-smoke", "1", "--linux-smoke", "1"],
-        vec!["--rootfs-smoke", "1", "--storage-smoke", "1"],
-    ] {
-        assert_eq!(
-            simulator(&firmware)
-                .args(args)
-                .output()
+        let saved = fs::read_to_string(directory.0.join("smoke.log")).unwrap();
+        assert_eq!(output.status.success(), pass, "{case}: {saved}: {output:?}");
+        assert!(saved.contains(expected), "{case}: {saved}");
+        assert!(saved.contains("PASS: backing image SHA-256 unchanged:"));
+        assert!(start.elapsed() < Duration::from_secs(5), "{case}");
+        let pid: i32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "Child leaked: {pid}");
+        if case == "group" {
+            let pid: i32 = fs::read_to_string(&descendant_file)
                 .unwrap()
-                .status
-                .code(),
-            Some(2)
-        );
+                .parse()
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::kill(pid, 0) },
+                -1,
+                "Descendant leaked: {pid}"
+            );
+        }
     }
-    let disk = directory.write("rootfs.raw", &[0; 512]);
-    let output = simulator(&firmware)
-        .args([
-            "--rootfs-smoke",
-            "1",
-            "--max-cycles",
-            "1000000000",
-            "--disk-ro",
-        ])
-        .arg(&disk)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("TIMEOUT: Linux disk-root /sbin/init marker not reached within 1 s"));
-    assert_eq!(fs::read(&disk).unwrap(), [0; 512]);
 }
 
 #[test]
-fn rootfs_make_target_selects_separate_artifacts_and_checks_integrity() {
+fn smoke_harness_validates_timeouts_and_protects_input_artifacts_from_log_aliases() {
+    let directory = TestDirectory::new();
+    let firmware = directory.write("firmware.elf", b"guest artifact");
+    for timeout in ["0", "-1", "nan", "inf"] {
+        let output = smoke_harness(&directory, "linux", &firmware)
+            .args(["--timeout", timeout, "--", env!("CARGO_BIN_EXE_rvsim-cli")])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!directory.0.join("smoke.log").exists());
+    }
+    for name in ["firmware.elf", "Image", "guest.dtb", "disk.raw"] {
+        let mut command = smoke_harness(&directory, "storage", &firmware);
+        let artifact = directory.0.join(name);
+        let bytes = fs::read(&artifact).unwrap();
+        let alias = directory.0.join(format!("{name}.log"));
+        fs::hard_link(&artifact, &alias).unwrap();
+        let output = command
+            .arg("--log")
+            .arg(&alias)
+            .args(["--", env!("CARGO_BIN_EXE_rvsim-cli")])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("Refusing to use an input artifact as the serial log"));
+        assert_eq!(fs::read(&artifact).unwrap(), bytes);
+    }
+    let alias = directory.0.join("symlink.log");
+    std::os::unix::fs::symlink(&firmware, &alias).unwrap();
+    let output = smoke_harness(&directory, "linux", &firmware)
+        .arg("--log")
+        .arg(alias)
+        .args(["--", env!("CARGO_BIN_EXE_rvsim-cli")])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(fs::read(&firmware).unwrap(), b"guest artifact");
+}
+
+#[test]
+fn smoke_make_targets_select_artifacts_and_check_markers_and_disk_integrity() {
     let directory = TestDirectory::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cargo = directory.write("fake-cargo", b"#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$TEST_ARGS\"\nprintf '%s\\n' \"$TEST_RESULT\"\nif [ \"$TEST_MUTATE\" = 1 ]; then printf x >>\"$TEST_DISK\"; fi\nexit \"$TEST_STATUS\"\n");
+    let cargo = directory.write("fake-cargo", b"#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$TEST_ARGS\"\nif [ \"$TEST_MUTATE\" = 1 ]; then printf x >>\"$TEST_DISK\"; fi\nprintf '%s\\n' \"$TEST_RESULT\"\nexit \"$TEST_STATUS\"\n");
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
-    let disk = directory.write("rootfs.raw", &[0; 512]);
-    let log = directory.0.join("rootfs.log");
-    let args_file = directory.0.join("args.txt");
-    for (result, status, mutate, pass) in [
-        (
-            "PASS: Linux disk-root /sbin/init reached after 42 steps in 1.000 s",
-            "0",
-            "0",
-            true,
-        ),
-        (
-            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
-            "0",
-            "0",
-            false,
-        ),
-        ("RVSIM_ROOTFS_FAIL stage=6", "1", "0", false),
-        (
-            "PASS: Linux disk-root /sbin/init reached after 42 steps in 1.000 s",
-            "0",
-            "1",
-            false,
-        ),
+    for name in [
+        "fw_jump.elf",
+        "Image",
+        "rvsim.dtb",
+        "storage.dtb",
+        "rootfs.dtb",
     ] {
-        let output = Command::new("make")
-            .current_dir(&root)
-            .arg("rootfs-smoke")
-            .arg(format!("CARGO={}", cargo.display()))
-            .arg(format!("ROOTFS_SMOKE_ARTIFACTS={}", directory.0.display()))
-            .arg(format!("ROOTFS_DISK={}", disk.display()))
-            .arg(format!("ROOTFS_SMOKE_LOG={}", log.display()))
-            .env("TEST_RESULT", result)
-            .env("TEST_STATUS", status)
-            .env("TEST_MUTATE", mutate)
-            .env("TEST_DISK", &disk)
-            .env("TEST_ARGS", &args_file)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), pass, "{output:?}");
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("overriding commands"));
-        let args = fs::read_to_string(&args_file).unwrap();
-        assert!(args.contains("\n--rootfs-smoke\n120\n"));
-        assert!(!args.contains("--storage-smoke"));
-        for name in ["fw_jump.elf", "rootfs.dtb", "Image"] {
-            assert!(args.contains(&directory.0.join(name).display().to_string()));
+        directory.write(name, b"guest artifact");
+    }
+    let args_file = directory.0.join("args.txt");
+    for (target, prefix, dtb, marker) in [
+        ("linux-smoke", "LINUX", "rvsim.dtb", "RVSIM_LINUX_BOOT_OK"),
+        (
+            "storage-smoke",
+            "STORAGE",
+            "storage.dtb",
+            "RVSIM_STORAGE_OK",
+        ),
+        ("rootfs-smoke", "ROOTFS", "rootfs.dtb", "RVSIM_ROOTFS_OK"),
+    ] {
+        for (result, status, mutate, pass) in [
+            (marker, "0", "0", true),
+            ("RVSIM_OTHER_OK", "0", "0", false),
+            ("GUEST_FAILURE", "1", "0", false),
+            (marker, "0", "1", target == "linux-smoke"),
+        ] {
+            let disk = directory.write("disk.raw", &[0; 512]);
+            let log = directory.0.join("make-smoke.log");
+            let mut command = Command::new("make");
+            command
+                .current_dir(&root)
+                .arg(target)
+                .arg(format!("CARGO={}", cargo.display()))
+                .arg(format!(
+                    "{prefix}_SMOKE_ARTIFACTS={}",
+                    directory.0.display()
+                ))
+                .arg(format!("{prefix}_SMOKE_LOG={}", log.display()));
+            if target != "linux-smoke" {
+                command.arg(format!("{prefix}_DISK={}", disk.display()));
+            }
+            let output = command
+                .env("TEST_RESULT", result)
+                .env("TEST_STATUS", status)
+                .env("TEST_MUTATE", mutate)
+                .env("TEST_DISK", &disk)
+                .env("TEST_ARGS", &args_file)
+                .output()
+                .unwrap();
+            let saved = fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                output.status.success(),
+                pass,
+                "{target}: {saved}: {output:?}"
+            );
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("overriding commands"));
+            let args = fs::read_to_string(&args_file).unwrap();
+            for option in ["--linux-smoke", "--storage-smoke", "--rootfs-smoke"] {
+                assert!(!args.contains(option), "{args}");
+            }
+            assert!(args.contains("\n--max-cycles\n18446744073709551615\n"));
+            assert_eq!(args.contains("\n--disk-ro\n"), target != "linux-smoke");
+            for name in ["fw_jump.elf", dtb, "Image"] {
+                assert!(args.contains(&directory.0.join(name).display().to_string()));
+            }
+            assert!(saved.starts_with(result), "{saved}");
+            if target != "linux-smoke" {
+                assert!(
+                    saved.contains(if mutate == "1" {
+                        "FAIL: backing image SHA-256 changed"
+                    } else {
+                        "PASS: backing image SHA-256 unchanged: "
+                    }),
+                    "{saved}"
+                );
+            }
         }
-        let saved = fs::read_to_string(&log).unwrap();
-        assert!(saved.starts_with(result));
-        assert!(saved.contains(if mutate == "1" {
-            "FAIL: backing image SHA-256 changed"
-        } else {
-            "PASS: backing image SHA-256 unchanged: "
-        }));
     }
 }
 
@@ -1223,88 +1279,9 @@ fn persistence_harness_rejects_input_log_aliases_and_invalid_timeouts() {
 }
 
 #[test]
-fn storage_make_target_saves_logs_and_fixture_does_not_overwrite_images() {
+fn storage_fixture_does_not_overwrite_images() {
     let directory = TestDirectory::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cargo = directory.write(
-        "fake-cargo",
-        b"#!/bin/sh\nprintf '%s\\n' \"$TEST_RESULT\"\nif [ \"$TEST_MUTATE\" = 1 ]; then printf x >>\"$TEST_DISK\"; fi\nexit \"$TEST_STATUS\"\n",
-    );
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
-    let disk = directory.write("fixture.raw", &[0; 512]);
-    let log = directory.0.join("serial.log");
-    for (result, status, mutate, success) in [
-        (
-            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
-            "0",
-            "0",
-            true,
-        ),
-        ("TIMEOUT: fixture", "1", "0", false),
-        ("RVSIM_STORAGE_FAIL stage=5", "1", "0", false),
-        ("RVSIM_STORAGE_FAIL stage=7", "1", "0", false),
-        ("wrong success marker", "0", "0", false),
-        (
-            "PASS: Linux /dev/vda verification reached after 42 steps in 1.000 s",
-            "0",
-            "1",
-            false,
-        ),
-        ("TIMEOUT: fixture", "1", "1", false),
-    ] {
-        let output = Command::new("make")
-            .current_dir(&root)
-            .arg("storage-smoke")
-            .arg(format!("CARGO={}", cargo.display()))
-            .arg(format!("STORAGE_SMOKE_LOG={}", log.display()))
-            .arg(format!("STORAGE_DISK={}", disk.display()))
-            .env("TEST_RESULT", result)
-            .env("TEST_STATUS", status)
-            .env("TEST_MUTATE", mutate)
-            .env("TEST_DISK", &disk)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), success, "{output:?}");
-        let saved = fs::read_to_string(&log).unwrap();
-        assert!(saved.starts_with(&format!("{result}\n")));
-        assert!(saved.contains(if mutate == "1" {
-            "FAIL: backing image SHA-256 changed"
-        } else {
-            "PASS: backing image SHA-256 unchanged: "
-        }));
-    }
-    let output = Command::new("make")
-        .current_dir(&root)
-        .arg("storage-smoke")
-        .arg(format!("CARGO={}", cargo.display()))
-        .arg(format!(
-            "STORAGE_DISK={}",
-            directory.0.join("missing.raw").display()
-        ))
-        .arg(format!("STORAGE_SMOKE_LOG={}", log.display()))
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(fs::read_to_string(&log)
-        .unwrap()
-        .contains("disk image must be a regular file"));
-    let bytes = fs::read(&disk).unwrap();
-    let alias = directory.0.join("image-alias.log");
-    fs::hard_link(&disk, &alias).unwrap();
-    for alias in [&disk, &alias] {
-        let output = Command::new("make")
-            .current_dir(&root)
-            .arg("storage-smoke")
-            .arg(format!("CARGO={}", cargo.display()))
-            .arg(format!("STORAGE_DISK={}", disk.display()))
-            .arg(format!("STORAGE_SMOKE_LOG={}", alias.display()))
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr)
-            .contains("Refusing to use the backing image as the serial log"));
-        assert_eq!(fs::read(&disk).unwrap(), bytes);
-    }
 
     let disk = directory.0.join("ext4.raw");
     let tools = directory.write(
@@ -1417,7 +1394,11 @@ fn signals_restore_terminal_canonical_mode_and_echo() {
             assert_eq!(libc::kill(child.id() as libc::pid_t, signal), 0);
         }
         assert_eq!(wait_for_exit(&mut child).code(), Some(128 + signal));
-        assert_eq!(termios(&slave).c_lflag, original.c_lflag);
+        // PENDIN is kernel-managed when canonical input is restored.
+        assert_eq!(
+            termios(&slave).c_lflag & !libc::PENDIN,
+            original.c_lflag & !libc::PENDIN
+        );
         drop(master);
     }
 }

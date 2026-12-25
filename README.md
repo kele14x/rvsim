@@ -351,11 +351,15 @@ artifacts built in OrbStack without copying them into the repository:
 make linux-smoke LINUX_SMOKE_ARTIFACTS=/path/to/artifacts
 ```
 
-The directory must contain `fw_jump.elf`, `rvsim.dtb`, and `Image`. The test
-reports simulator steps and host wall time at the marker, and saves the serial
-log and simulator diagnostics to `target/linux-smoke.log` on pass or failure.
-Override the 120-second timeout with `LINUX_SMOKE_TIMEOUT` (in seconds) and the
-log path with `LINUX_SMOKE_LOG`.
+The directory must contain `fw_jump.elf`, `rvsim.dtb`, and `Image`. Python 3 is
+required. The shared `tests/initramfs/smoke.py` harness launches the ordinary
+simulator, checks complete UART marker lines on stdout, enforces a host wall-clock
+deadline, and terminates the simulator process group on every outcome. Smoke
+markers and deadlines are test-harness concerns, not simulator CLI options.
+The test reports host wall time at the marker and saves serial output and simulator
+diagnostics to `target/linux-smoke.log` on pass or failure. Override the
+120-second timeout with `LINUX_SMOKE_TIMEOUT` (in seconds) and the log path with
+`LINUX_SMOKE_LOG`.
 
 ### Read-only virtio-blk storage smoke test
 
@@ -399,7 +403,7 @@ checks `BLKROGET`, mounts `/dev/vda` read-only at `/mnt`, and reads
 `/mnt/hello.txt` to EOF. It checks the exact length and contents before printing
 the text and `RVSIM_STORAGE_OK`. The target also checks the backing image's
 SHA-256 before and after execution, including failed runs; any change fails the
-test. It reports steps and wall time and saves the serial output and checksum
+test. The harness reports wall time and saves the serial output and checksum
 result to `target/storage-smoke.log` on success or failure. Override
 `STORAGE_DISK`, `STORAGE_SMOKE_TIMEOUT` (default 120 seconds), and
 `STORAGE_SMOKE_LOG` as needed.
@@ -522,8 +526,8 @@ each successful write synchronizes the backing file before completion; a sync
 failure returns IOERR. QueueNotify still completes DMA synchronously before
 the CPU continues.
 
-The smoke modes reject `--disk` and `--disk-rw`; `--storage-smoke` and
-`--rootfs-smoke` require `--disk-ro`.
+The storage and rootfs smoke harness always attaches images with `--disk-ro`
+and checks their SHA-256 after the simulator has stopped, even on failure.
 
 ### Optional writable disk and reboot persistence
 
@@ -590,8 +594,8 @@ gdb-multiarch program.elf
 port, reported on stderr as `GDB listening on 127.0.0.1:<port>`. The listener
 binds **only to loopback** and accepts one connection; do not expose it through
 an untrusted port forward, because the debugger can change guest state.
-Without `--gdb`, execution is unchanged. Debugging cannot be combined with
-`--linux-smoke`, `--storage-smoke`, or `--rootfs-smoke`.
+Without `--gdb`, execution is unchanged. The automated smoke harness runs the
+simulator without GDB so that guest execution starts immediately.
 
 The single-hart, all-stop target supports integer registers, PC, all 32 FP64
 registers and FCSR, RAM reads and writes (including binary writes), single-step

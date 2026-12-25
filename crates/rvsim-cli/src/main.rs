@@ -4,10 +4,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 mod gdb;
 
@@ -22,50 +21,6 @@ use rvsim_mem::uart::Uart;
 use rvsim_mem::virtio_blk::VirtioBlk;
 
 static EXIT_SIGNAL: AtomicI32 = AtomicI32::new(0);
-const LINUX_BOOT_MARKER: &[u8] = b"RVSIM_LINUX_BOOT_OK";
-
-struct SmokeConsole {
-    stdout: io::Stdout,
-    reached: Arc<AtomicBool>,
-    marker: &'static [u8],
-    failed: Option<(&'static [u8], Arc<AtomicBool>)>,
-    line: Vec<u8>,
-}
-
-impl Write for SmokeConsole {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = self.stdout.write(bytes)?;
-        for &byte in &bytes[..written] {
-            if byte == b'\n' {
-                if self.line.strip_suffix(b"\r").unwrap_or(&self.line) == self.marker {
-                    self.reached.store(true, Ordering::Relaxed);
-                }
-                if let Some((prefix, failed)) = &self.failed {
-                    if self.line.strip_prefix(*prefix).is_some_and(|suffix| {
-                        suffix.is_empty() || suffix.starts_with(b" ") || suffix == b"\r"
-                    }) {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                }
-                self.line.clear();
-            } else if self.line.len()
-                < if self.failed.is_some() {
-                    128
-                } else {
-                    self.marker.len() + 2
-                }
-            {
-                self.line.push(byte);
-            }
-        }
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stdout.flush()
-    }
-}
-
 extern "C" fn request_exit(signal: libc::c_int) {
     EXIT_SIGNAL.store(signal, Ordering::Relaxed);
 }
@@ -190,9 +145,6 @@ struct CliArgs {
     kernel_addr: u32,
     tohost_elf: Option<String>,
     max_cycles: Option<u64>,
-    linux_smoke: Option<Duration>,
-    storage_smoke: Option<Duration>,
-    rootfs_smoke: Option<Duration>,
     disk: Option<DiskArgs>,
     gdb_port: Option<u16>,
 }
@@ -207,9 +159,6 @@ fn parse_args() -> CliArgs {
     let mut kernel_addr: u32 = DEFAULT_KERNEL_ADDR;
     let mut max_cycles: Option<u64> = None;
     let mut tohost_elf: Option<String> = None;
-    let mut linux_smoke = None;
-    let mut storage_smoke = None;
-    let mut rootfs_smoke = None;
     let mut disk: Option<DiskArgs> = None;
     let mut gdb_port = None;
 
@@ -301,42 +250,6 @@ fn parse_args() -> CliArgs {
                         }),
                 );
             }
-            "--linux-smoke" => {
-                linux_smoke = Some(
-                    iter.next()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|&seconds| seconds > 0)
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| {
-                            eprintln!("--linux-smoke requires a positive timeout in seconds");
-                            process::exit(2);
-                        }),
-                );
-            }
-            "--storage-smoke" => {
-                storage_smoke = Some(
-                    iter.next()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|&seconds| seconds > 0)
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| {
-                            eprintln!("--storage-smoke requires a positive timeout in seconds");
-                            process::exit(2);
-                        }),
-                );
-            }
-            "--rootfs-smoke" => {
-                rootfs_smoke = Some(
-                    iter.next()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|&seconds| seconds > 0)
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| {
-                            eprintln!("--rootfs-smoke requires a positive timeout in seconds");
-                            process::exit(2);
-                        }),
-                );
-            }
             "--disk" | "--disk-ro" | "--disk-rw" => {
                 if disk.is_some() {
                     eprintln!("--disk, --disk-ro and --disk-rw accept exactly one disk image");
@@ -377,37 +290,6 @@ fn parse_args() -> CliArgs {
         process::exit(1);
     });
 
-    if gdb_port.is_some()
-        && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
-    {
-        eprintln!("--gdb cannot be used with smoke modes");
-        process::exit(2);
-    }
-    if linux_smoke.is_some() && storage_smoke.is_some() {
-        eprintln!("--linux-smoke and --storage-smoke are mutually exclusive");
-        process::exit(2);
-    }
-    if rootfs_smoke.is_some() && (linux_smoke.is_some() || storage_smoke.is_some()) {
-        eprintln!("--rootfs-smoke is mutually exclusive with other smoke modes");
-        process::exit(2);
-    }
-    if disk
-        .as_ref()
-        .is_some_and(|disk| disk.mode != DiskMode::ReadOnly)
-        && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
-    {
-        eprintln!("--disk and --disk-rw cannot be used with read-only smoke tests; use --disk-ro");
-        process::exit(2);
-    }
-    if storage_smoke.is_some() && disk.is_none() {
-        eprintln!("--storage-smoke requires --disk-ro");
-        process::exit(2);
-    }
-    if rootfs_smoke.is_some() && disk.is_none() {
-        eprintln!("--rootfs-smoke requires --disk-ro");
-        process::exit(2);
-    }
-
     CliArgs {
         elf_path,
         dtb_path,
@@ -418,9 +300,6 @@ fn parse_args() -> CliArgs {
         kernel_addr,
         tohost_elf,
         max_cycles,
-        linux_smoke,
-        storage_smoke,
-        rootfs_smoke,
         disk,
         gdb_port,
     }
@@ -458,14 +337,11 @@ fn print_usage() {
     eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
     eprintln!("  --gdb <port>          Wait paused for GDB on 127.0.0.1 (0 picks a free port).");
-    eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
     eprintln!("  --disk <path>         Attach a writable copy of a raw disk image. The");
     eprintln!("                        copy is made in the temp dir and deleted on exit.");
     eprintln!("  --disk-ro <path>      Attach a read-only raw virtio-blk disk image.");
     eprintln!("  --disk-rw <path>      Attach a writable image directly; modifies the host");
     eprintln!("                        file. Use a disposable copy, not your original image.");
-    eprintln!("  --storage-smoke <sec> Pass on UART line RVSIM_STORAGE_OK before timeout.");
-    eprintln!("  --rootfs-smoke <sec>  Pass on UART line RVSIM_ROOTFS_OK before timeout.");
 }
 
 fn load_segments(
@@ -543,19 +419,6 @@ fn main() {
 }
 
 fn run(args: CliArgs) -> i32 {
-    let smoke = args
-        .linux_smoke
-        .or(args.storage_smoke)
-        .or(args.rootfs_smoke)
-        .map(|timeout| (Instant::now(), timeout, Arc::new(AtomicBool::new(false))));
-    let smoke_failed = Arc::new(AtomicBool::new(false));
-    let smoke_label = if args.rootfs_smoke.is_some() {
-        "Linux disk-root /sbin/init"
-    } else if args.storage_smoke.is_some() {
-        "Linux /dev/vda verification"
-    } else {
-        "Linux /init"
-    };
     let elf_data = fs::read(&args.elf_path).unwrap_or_else(|e| {
         eprintln!("Failed to read {}: {}", args.elf_path, e);
         process::exit(1);
@@ -569,31 +432,12 @@ fn run(args: CliArgs) -> i32 {
     let ram = FlatMemory::new(RAM_SIZE, RAM_BASE);
     let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
     let mut gdb_output = None;
-    let serial: Box<dyn Write + Send> = match &smoke {
-        Some((_, _, reached)) => Box::new(SmokeConsole {
-            stdout: io::stdout(),
-            reached: reached.clone(),
-            marker: if args.rootfs_smoke.is_some() {
-                b"RVSIM_ROOTFS_OK"
-            } else if args.storage_smoke.is_some() {
-                b"RVSIM_STORAGE_OK"
-            } else {
-                LINUX_BOOT_MARKER
-            },
-            failed: if args.rootfs_smoke.is_some() {
-                Some((b"RVSIM_ROOTFS_FAIL", smoke_failed.clone()))
-            } else {
-                args.storage_smoke
-                    .map(|_| (b"RVSIM_STORAGE_FAIL".as_slice(), smoke_failed.clone()))
-            },
-            line: Vec::new(),
-        }),
-        None if args.gdb_port.is_some() => {
-            let (writer, output) = gdb::console();
-            gdb_output = Some(output);
-            writer
-        }
-        None => Box::new(io::stdout()),
+    let serial: Box<dyn Write + Send> = if args.gdb_port.is_some() {
+        let (writer, output) = gdb::console();
+        gdb_output = Some(output);
+        writer
+    } else {
+        Box::new(io::stdout())
     };
     let uart = Uart::new(serial, rx_queue.clone());
     // Declared before `bus` so the bus drops (closing the copy) before the
@@ -698,9 +542,7 @@ fn run(args: CliArgs) -> i32 {
         None
     };
 
-    let tohost_result = if smoke.is_some() {
-        Ok(None)
-    } else if let Some(path) = &args.tohost_elf {
+    let tohost_result = if let Some(path) = &args.tohost_elf {
         fs::read(path)
             .map_err(|error| format!("cannot read {}: {}", path, error))
             .and_then(|data| {
@@ -725,7 +567,7 @@ fn run(args: CliArgs) -> i32 {
         }
     };
 
-    if smoke.is_none() && tohost_addr.is_none() && dtb_loaded_at.is_none() {
+    if tohost_addr.is_none() && dtb_loaded_at.is_none() {
         // Only warn for riscv-tests-style binaries; a real kernel boot won't have tohost.
         eprintln!("Warning: 'tohost' symbol not found in ELF");
     }
@@ -748,7 +590,7 @@ fn run(args: CliArgs) -> i32 {
             return 1;
         }
     };
-    let _termios_guard = if args.kernel_path.is_some() && smoke.is_none() {
+    let _termios_guard = if args.kernel_path.is_some() {
         let guard = set_minimal_raw_mode();
         let rq = rx_queue.clone();
         thread::spawn(move || {
@@ -817,36 +659,6 @@ fn run(args: CliArgs) -> i32 {
         pc_idx = (pc_idx + 1) & 7;
         hart.step(&mut bus, pending);
         cycle_count += 1;
-        if let Some((start, timeout, marker)) = &smoke {
-            let reached = marker.load(Ordering::Relaxed);
-            let failed = smoke_failed.load(Ordering::Relaxed);
-            if reached || failed || cycle_count & 0xfff == 0 {
-                let elapsed = start.elapsed();
-                if failed {
-                    eprintln!(
-                        "FAIL: {smoke_label} failed after {cycle_count} steps in {:.3} s",
-                        elapsed.as_secs_f64()
-                    );
-                    return 1;
-                }
-                if elapsed >= *timeout {
-                    eprintln!(
-                        "TIMEOUT: {smoke_label} marker not reached within {} s ({} steps)",
-                        timeout.as_secs(),
-                        cycle_count
-                    );
-                    return 1;
-                }
-                if reached {
-                    eprintln!(
-                        "PASS: {smoke_label} reached after {} steps in {:.3} s",
-                        cycle_count,
-                        elapsed.as_secs_f64()
-                    );
-                    return 0;
-                }
-            }
-        }
         if sbi_log && prev_priv == 1 && hart.priv_mode == 3 {
             eprintln!(
                 "[{}] SBI ecall @ 0x{:08x}: eid=0x{:08x} fid=0x{:08x} a0=0x{:08x} a1=0x{:08x}",

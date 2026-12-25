@@ -51,8 +51,7 @@ DEBUGFS              ?= debugfs
 STORAGE_SMOKE_ARTIFACTS ?=
 STORAGE_SMOKE_TIMEOUT ?= 120
 STORAGE_SMOKE_LOG     ?= target/storage-smoke.log
-STORAGE_SMOKE_OPTION  ?= --storage-smoke
-STORAGE_SMOKE_LABEL   ?= Linux /dev/vda verification
+STORAGE_SMOKE_MODE    ?= storage
 STORAGE_DTB_FILE      ?= storage.dtb
 STORAGE_SMOKE_DTB     ?= $(STORAGE_DTB)
 ROOTFS_BIN_DIR        ?= tests/linux-bin/rootfs
@@ -340,7 +339,7 @@ rootfs-smoke:
 	$(MAKE) storage-smoke STORAGE_IMAGE="$(ROOTFS_IMAGE)" STORAGE_SMOKE_DTB="$(ROOTFS_DTB)" \
 		STORAGE_DISK="$(ROOTFS_DISK)" STORAGE_SMOKE_ARTIFACTS="$(ROOTFS_SMOKE_ARTIFACTS)" \
 		STORAGE_SMOKE_TIMEOUT="$(ROOTFS_SMOKE_TIMEOUT)" STORAGE_SMOKE_LOG="$(ROOTFS_SMOKE_LOG)" \
-		STORAGE_SMOKE_OPTION=--rootfs-smoke STORAGE_SMOKE_LABEL='Linux disk-root /sbin/init' STORAGE_DTB_FILE=rootfs.dtb
+		STORAGE_SMOKE_MODE=rootfs STORAGE_DTB_FILE=rootfs.dtb
 
 linux-storage-build:
 	$(MAKE) linux-build LINUX_BIN_DIR="$(STORAGE_BIN_DIR)" \
@@ -358,36 +357,12 @@ storage-disk:
 	python3 -I tests/initramfs/storage-disk.py create "$(STORAGE_DISK)" --mke2fs "$(MKE2FS)" --debugfs "$(DEBUGFS)"
 
 storage-smoke:
-	@test ! "$(STORAGE_DISK)" -ef "$(STORAGE_SMOKE_LOG)" || { printf '%s\n' 'Refusing to use the backing image as the serial log.' >&2; exit 1; }
-	@mkdir -p "$$(dirname "$(STORAGE_SMOKE_LOG)")"
-	@result=0; \
-	before=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>"$(STORAGE_SMOKE_LOG)") || { \
-		cat "$(STORAGE_SMOKE_LOG)"; printf 'Serial log: %s\n' "$(STORAGE_SMOKE_LOG)"; exit 1; }; \
-	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
-		"$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+	python3 -I tests/initramfs/smoke.py --mode "$(STORAGE_SMOKE_MODE)" \
+		--firmware "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
 		--dtb "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/$(STORAGE_DTB_FILE),$(STORAGE_SMOKE_DTB))" \
 		--kernel "$(if $(STORAGE_SMOKE_ARTIFACTS),$(STORAGE_SMOKE_ARTIFACTS)/Image,$(STORAGE_IMAGE))" \
-		--disk-ro "$(STORAGE_DISK)" $(STORAGE_SMOKE_OPTION) "$(STORAGE_SMOKE_TIMEOUT)" \
-		</dev/null >"$(STORAGE_SMOKE_LOG)" 2>&1 || result=$$?; \
-	if after=$$(python3 -I tests/initramfs/storage-disk.py sha256 "$(STORAGE_DISK)" 2>>"$(STORAGE_SMOKE_LOG)"); then \
-		if [ "$$before" = "$$after" ]; then \
-			printf 'PASS: backing image SHA-256 unchanged: %s\n' "$$after" >>"$(STORAGE_SMOKE_LOG)"; \
-		else \
-			printf 'FAIL: backing image SHA-256 changed\n' >>"$(STORAGE_SMOKE_LOG)"; result=1; \
-		fi; \
-	else \
-		printf 'FAIL: backing image SHA-256 unavailable\n' >>"$(STORAGE_SMOKE_LOG)"; result=1; \
-	fi; \
-	if [ "$$result" -eq 0 ]; then \
-		grep '^PASS: $(STORAGE_SMOKE_LABEL) reached ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
-	fi; \
-	if [ "$$result" -eq 0 ]; then \
-		grep '^PASS: backing image SHA-256 unchanged: ' "$(STORAGE_SMOKE_LOG)" || result=$$?; \
-	else \
-		tail -n 15 "$(STORAGE_SMOKE_LOG)"; \
-	fi; \
-	printf 'Serial log: %s\n' "$(STORAGE_SMOKE_LOG)"; \
-	exit "$$result"
+		--disk "$(STORAGE_DISK)" --timeout "$(STORAGE_SMOKE_TIMEOUT)" --log "$(STORAGE_SMOKE_LOG)" \
+		-- $(CARGO) run --release --quiet $(CARGO_FLAGS) --
 
 linux: release-build $(OPENSBI_ELF) device-tree
 	$(CARGO) run --release $(CARGO_FLAGS) -- \
@@ -396,17 +371,9 @@ linux: release-build $(OPENSBI_ELF) device-tree
 		--kernel $(LINUX_IMAGE)
 
 linux-smoke:
-	@mkdir -p "$$(dirname "$(LINUX_SMOKE_LOG)")"
-	@result=0; \
-	$(CARGO) run --release --quiet $(CARGO_FLAGS) -- \
-		"$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
+	python3 -I tests/initramfs/smoke.py --mode linux \
+		--firmware "$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/fw_jump.elf,$(OPENSBI_ELF))" \
 		--dtb "$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/rvsim.dtb,$(DEVICE_TREE_DTB))" \
 		--kernel "$(if $(LINUX_SMOKE_ARTIFACTS),$(LINUX_SMOKE_ARTIFACTS)/Image,$(LINUX_IMAGE))" \
-		--linux-smoke "$(LINUX_SMOKE_TIMEOUT)" </dev/null >"$(LINUX_SMOKE_LOG)" 2>&1 || result=$$?; \
-	if [ "$$result" -eq 0 ]; then \
-		grep '^PASS: Linux /init reached ' "$(LINUX_SMOKE_LOG)" || result=$$?; \
-	else \
-		tail -n 15 "$(LINUX_SMOKE_LOG)"; \
-	fi; \
-	printf 'Serial log: %s\n' "$(LINUX_SMOKE_LOG)"; \
-	exit "$$result"
+		--timeout "$(LINUX_SMOKE_TIMEOUT)" --log "$(LINUX_SMOKE_LOG)" \
+		-- $(CARGO) run --release --quiet $(CARGO_FLAGS) --

@@ -755,7 +755,7 @@ fn kill_debugger(rsp: &mut Rsp, simulator: &mut Simulator) {
 }
 
 #[test]
-fn gdb_arguments_are_decimal_u16_unique_and_exclusive_with_every_smoke() {
+fn gdb_arguments_are_decimal_u16_and_unique() {
     let mut invalid = vec![vec!["--gdb"], vec!["--gdb", "0", "--gdb", "0"]];
     for port in [
         "",
@@ -773,10 +773,6 @@ fn gdb_arguments_are_decimal_u16_unique_and_exclusive_with_every_smoke() {
         "NaN",
     ] {
         invalid.push(vec!["--gdb", port]);
-    }
-    for smoke in ["--linux-smoke", "--storage-smoke", "--rootfs-smoke"] {
-        invalid.push(vec!["--gdb", "0", smoke, "1", "--disk-ro", "@disk"]);
-        invalid.push(vec![smoke, "1", "--disk-ro", "@disk", "--gdb", "0"]);
     }
     for arguments in invalid {
         let mut simulator = Simulator::spawn(0x80, false, &arguments);
