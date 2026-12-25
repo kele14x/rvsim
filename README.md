@@ -9,14 +9,165 @@ All guest builds use one GNU RISC-V Linux/glibc toolchain from the
 GCC, GNU binutils, and the RV32 libc/sysroot. LLVM and a separate bare-metal
 Newlib compiler are not required. Rust/Cargo builds the simulator for the host.
 
-### Linux
+The Linux/glibc build supplies static libc, headers and libgcc for BusyBox;
+it also builds freestanding firmware and ISA tests with `-nostdlib`.
+All recipes default to `CROSS_COMPILE=riscv32-unknown-linux-gnu-`. Override
+that one variable consistently if your equivalent RV32-capable GNU Linux
+compiler has another prefix. A default RV64 sysroot without RV32 libraries is
+not sufficient. ISA test C code uses `ilp32d` to match this sysroot.
 
-Use the upstream `riscv32-glibc-ubuntu-24.04-gcc.tar.xz` release artifact,
-not the `elf` or `llvm` archive. Match the compiler's host architecture to your
-Linux machine; the Ubuntu release binaries run on x86-64 Linux. Verify the
-release's SHA-256 digest before extracting it. The guest build targets are
-verified with upstream release `2026.12.24` (GCC `16.1.0`). Add its `bin`
-directory to `PATH`, for example:
+Choose the build environment for your host:
+
+| Host | Recommended guest-build environment |
+| --- | --- |
+| Linux x86-64 or ARM64 | Docker below for a pinned environment, or [native Linux tools](#native-linux-tools) for lower overhead. |
+| macOS Intel | Docker Desktop or OrbStack, using `linux/amd64`. |
+| macOS Apple Silicon | Docker Desktop or OrbStack, using `linux/arm64`; `linux/amd64` also works with emulation. |
+| Windows x86-64 or ARM64 | Docker Desktop in Linux-container mode with WSL 2 integration, using the matching architecture. Run the commands below in WSL Bash, not PowerShell. Native tools inside WSL are another option. |
+
+Rust/Cargo stays on the machine running the simulator; it is not included in
+this guest-builder image. macOS and Windows do not need a native RISC-V C
+compiler. The examples use Bash in a macOS/Linux terminal or WSL on Windows,
+and start in the repository root.
+
+### Docker toolchain image
+
+[Dockerfile](Dockerfile) pins:
+
+- Ubuntu `24.04` by its multi-architecture image digest, plus Alpine `3.23.0`
+  by digest solely to bootstrap CA certificates for the HTTPS package service.
+- Ubuntu packages to snapshot `20261224T000000Z` for both architectures.
+- GNU toolchain release `2026.12.24` (GCC `16.1.0`): x86-64 downloads
+  `riscv32-glibc-ubuntu-24.04-gcc.tar.xz` and verifies SHA-256
+  `52eca0edb858be40ddc4ef7f68c74f59225637317b5685614f092163c1dce808`;
+  ARM64 builds source revision `a25d14f4d45301e2878a49541cdfa573ea99de3d`
+  and its pinned submodules for `rv32gc` / `ilp32d`.
+
+Both images provide GCC, binutils, GDB, the RV32 glibc sysroot, and host tools
+for ISA tests, OpenSBI, Linux, BusyBox, device trees and ext4 fixtures. The image
+build checks the compiler target and links a static RV32 glibc program. These
+pins freeze the inputs, not a guarantee of byte-identical image output; update
+the pins together to pick up security fixes. Ubuntu snapshots are retained for
+at least two years, so older pins may eventually need refreshing.
+
+#### Build for x86-64 or ARM64
+
+Select one pair matching the **container host**, not the RV32 guest:
+
+```bash
+# Intel/AMD Linux, Intel Mac, or x86-64 Windows/WSL:
+PLATFORM=linux/amd64
+IMAGE=rvsim-toolchain:2026.12.24-amd64
+
+# Alternatively, ARM64 Linux, Apple Silicon, or ARM64 Windows/WSL:
+# PLATFORM=linux/arm64
+# IMAGE=rvsim-toolchain:2026.12.24-arm64
+
+docker buildx build --load --platform "$PLATFORM" --tag "$IMAGE" - < Dockerfile
+```
+
+Passing the Dockerfile on stdin avoids sending the checkout, submodules or
+host build outputs as a Docker build context. ARM64 compiles the toolchain
+from source because upstream only publishes x86-64 binaries; allow substantial
+time, several GB of RAM and tens of GB of free Docker disk space. It defaults
+to four build jobs; append `--build-arg TOOLCHAIN_JOBS=2` before `-` on a
+memory-constrained machine. Building for the other architecture requires
+emulation support and is slower, especially the ARM64 source build. Docker
+Desktop and OrbStack normally provide emulation; on Linux, prefer a native
+builder for each architecture.
+
+#### Build guests on a Linux filesystem
+
+Use a Docker named volume for the checkout. A macOS/Windows bind mount can be
+case-insensitive and is unsuitable for Linux kernel sources, even if the output
+directory lives in a volume. On Windows with WSL, keep the original checkout
+under the Linux home directory, not `/mnt/c`. A normal standalone clone is
+required for this copy workflow, not a Git worktree with an external `.git`.
+
+Copy the current checkout, including uncommitted changes and Git/submodule
+metadata, into a new volume once:
+
+```bash
+docker volume create rvsim-work
+docker run --rm --platform "$PLATFORM" \
+    --mount type=volume,src=rvsim-work,dst=/work \
+    --mount "type=bind,src=$PWD,dst=/input,readonly" \
+    "$IMAGE" bash -euo pipefail -c '
+        test -d /input/.git
+        test ! -e /work/rvsim/.git
+        tar -C /input --exclude=./target --exclude=./.qoder -cf - . |
+            tar -C /work/rvsim --no-same-owner -xf -
+    '
+```
+
+The copy refuses to overwrite an existing volume checkout. For a different
+checkout, choose a new volume name in all commands. Subsequent host edits do
+not automatically sync into the volume; edit there or explicitly copy changed
+files before rebuilding. Do not copy kernel sources back to a case-insensitive
+host filesystem.
+
+Build only the guest artifacts, leaving simulator execution to the host:
+
+```bash
+docker run --rm --platform "$PLATFORM" \
+    --mount type=volume,src=rvsim-work,dst=/work \
+    "$IMAGE" bash -euc '
+        make -j"$(nproc)" riscv-tests-build opensbi-build device-tree linux-build
+    '
+```
+
+For an interactive builder shell, use the same volume:
+
+```bash
+docker run --rm -it --platform "$PLATFORM" \
+    --mount type=volume,src=rvsim-work,dst=/work "$IMAGE"
+```
+
+Run other build-only targets there, such as `busybox-build`,
+`linux-storage-build`, `storage-disk`, `linux-rootfs-build`, or
+`busybox-rootfs-disk`. Targets that run the simulator (such as `linux`,
+`riscv-tests`, and smoke tests) need host Rust/Cargo and should run outside
+this image.
+
+Export artifacts with `docker cp` from a stopped container attached to the
+volume; removing this temporary container does not delete the volume:
+
+```bash
+BUILDER=$(docker create --platform "$PLATFORM" \
+    --mount type=volume,src=rvsim-work,dst=/work "$IMAGE")
+mkdir -p tests/riscv-tests-bin tests/opensbi-bin tests/device-tree-bin tests/linux-bin
+docker cp "$BUILDER:/work/rvsim/tests/riscv-tests-bin/." tests/riscv-tests-bin/
+docker cp "$BUILDER:/work/rvsim/tests/opensbi-bin/." tests/opensbi-bin/
+docker cp "$BUILDER:/work/rvsim/tests/device-tree-bin/." tests/device-tree-bin/
+docker cp "$BUILDER:/work/rvsim/tests/linux-bin/Image" tests/linux-bin/Image
+docker rm "$BUILDER"
+cargo run --release -- tests/opensbi-bin/fw_jump.elf \
+    --dtb tests/device-tree-bin/rvsim.dtb --kernel tests/linux-bin/Image
+```
+
+Export additional artifacts from their corresponding output directories as
+needed. The volume persists across container runs; deleting it also deletes
+the builder checkout and all guest outputs. On Windows, the example runs the
+Linux-host simulator in WSL; to run the native Windows simulator, copy the
+artifacts into the Windows checkout and run the same Cargo command there.
+
+### Native Linux tools
+
+On Linux, Docker is optional. Native tools avoid container overhead and let you
+build and run in the same checkout. Use a case-sensitive filesystem and avoid
+spaces in checkout paths. On Debian / Ubuntu, install guest-build dependencies:
+
+```bash
+sudo apt update
+sudo apt install build-essential ca-certificates git python3 flex bison bc gawk \
+    libssl-dev libelf-dev device-tree-compiler cpio xz-utils pkg-config file e2fsprogs
+```
+
+For x86-64 Linux, use upstream release `2026.12.24`'s
+`riscv32-glibc-ubuntu-24.04-gcc.tar.xz`, not the `elf` or `llvm` archive.
+These Ubuntu 24.04 binaries require compatible host libraries; on other Linux
+distributions, use Docker or build from source. Verify the SHA-256 above before
+extracting into an empty directory, then add the extracted `riscv/bin` to `PATH`:
 
 ```bash
 export PATH="/opt/riscv/bin:$PATH"
@@ -25,42 +176,24 @@ export CROSS_COMPILE=riscv32-unknown-linux-gnu-
 "${CROSS_COMPILE}gcc" -print-sysroot
 ```
 
-For another host architecture, build the same toolchain from upstream after
-installing the prerequisites listed in its README:
+For ARM64 Linux, or to build on another compatible Linux distribution, install
+the toolchain prerequisites from the upstream README (the Dockerfile lists
+those used on Ubuntu), then build the same pinned source revision:
 
 ```bash
 git clone https://github.com/riscv-collab/riscv-gnu-toolchain.git
 cd riscv-gnu-toolchain
-./configure --prefix="$HOME/opt/riscv" --with-arch=rv32gc --with-abi=ilp32d
-make -j"$(nproc)" linux
+git checkout --detach a25d14f4d45301e2878a49541cdfa573ea99de3d
+./configure --prefix="$HOME/opt/riscv" --with-arch=rv32gc --with-abi=ilp32d \
+    --with-languages=c,c++
+make -j4 linux
 export PATH="$HOME/opt/riscv/bin:$PATH"
+export CROSS_COMPILE=riscv32-unknown-linux-gnu-
 ```
 
-The Linux/glibc build supplies static libc, headers and libgcc for BusyBox;
-it also builds freestanding firmware and ISA tests with `-nostdlib`.
-All recipes default to `CROSS_COMPILE=riscv32-unknown-linux-gnu-`. Override
-that one variable consistently if your equivalent RV32-capable GNU Linux
-compiler has another prefix. A default RV64 sysroot without RV32 libraries is
-not sufficient. ISA test C code uses `ilp32d` to match this sysroot.
-
-Host dependencies for guest builds on Debian / Ubuntu:
-
-```bash
-sudo apt install build-essential ca-certificates git python3 flex bison bc gawk \
-    libssl-dev libelf-dev device-tree-compiler cpio xz-utils pkg-config file
-```
-
-### macOS and Windows
-
-On macOS, build guests inside a Linux container or VM, such as OrbStack.
-Install the GNU toolchain and host dependencies inside it, and keep the Linux
-checkout on its case-sensitive filesystem, not a macOS bind mount; avoid
-spaces in checkout paths. On Apple Silicon, build the toolchain for Linux
-ARM64 or use an x86-64 Linux container for the upstream x86-64 release.
-On Windows, use WSL and follow the Linux instructions.
-
-Copy the guest artifacts back to run the native host simulator; macOS does
-not need its own RISC-V C compiler when using prebuilt guests.
+Submodules are fetched at the revisions pinned by that commit on demand; do
+not use `git submodule update --remote`. Adjust build parallelism for available
+memory. Install Rust/Cargo separately to build and run the simulator.
 
 ## Run ISA Tests
 
