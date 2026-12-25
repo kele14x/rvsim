@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod gdb;
+
 use goblin::elf::{header, Elf};
 use rvsim_core::cpu::Hart;
 use rvsim_core::mem::Memory;
@@ -192,6 +194,7 @@ struct CliArgs {
     storage_smoke: Option<Duration>,
     rootfs_smoke: Option<Duration>,
     disk: Option<DiskArgs>,
+    gdb_port: Option<u16>,
 }
 
 fn parse_args() -> CliArgs {
@@ -208,6 +211,7 @@ fn parse_args() -> CliArgs {
     let mut storage_smoke = None;
     let mut rootfs_smoke = None;
     let mut disk: Option<DiskArgs> = None;
+    let mut gdb_port = None;
 
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -279,6 +283,23 @@ fn parse_args() -> CliArgs {
                     eprintln!("--max-cycles: cannot parse '{}' as u64", v);
                     process::exit(2);
                 }));
+            }
+            "--gdb" => {
+                if gdb_port.is_some() {
+                    eprintln!("--gdb accepts exactly one port");
+                    process::exit(2);
+                }
+                gdb_port = Some(
+                    iter.next()
+                        .filter(|value| {
+                            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("--gdb requires a decimal TCP port (0-65535)");
+                            process::exit(2);
+                        }),
+                );
             }
             "--linux-smoke" => {
                 linux_smoke = Some(
@@ -356,6 +377,12 @@ fn parse_args() -> CliArgs {
         process::exit(1);
     });
 
+    if gdb_port.is_some()
+        && (linux_smoke.is_some() || storage_smoke.is_some() || rootfs_smoke.is_some())
+    {
+        eprintln!("--gdb cannot be used with smoke modes");
+        process::exit(2);
+    }
     if linux_smoke.is_some() && storage_smoke.is_some() {
         eprintln!("--linux-smoke and --storage-smoke are mutually exclusive");
         process::exit(2);
@@ -395,6 +422,7 @@ fn parse_args() -> CliArgs {
         storage_smoke,
         rootfs_smoke,
         disk,
+        gdb_port,
     }
 }
 
@@ -429,6 +457,7 @@ fn print_usage() {
     );
     eprintln!("  --tohost-elf <path>   Read tohost from the raw payload's companion ELF.");
     eprintln!("  --max-cycles <n>      Maximum simulation cycles (default 1B).");
+    eprintln!("  --gdb <port>          Wait paused for GDB on 127.0.0.1 (0 picks a free port).");
     eprintln!("  --linux-smoke <sec>   Pass on UART line RVSIM_LINUX_BOOT_OK before timeout.");
     eprintln!("  --disk <path>         Attach a writable copy of a raw disk image. The");
     eprintln!("                        copy is made in the temp dir and deleted on exit.");
@@ -539,6 +568,7 @@ fn run(args: CliArgs) -> i32 {
 
     let ram = FlatMemory::new(RAM_SIZE, RAM_BASE);
     let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mut gdb_output = None;
     let serial: Box<dyn Write + Send> = match &smoke {
         Some((_, _, reached)) => Box::new(SmokeConsole {
             stdout: io::stdout(),
@@ -558,6 +588,11 @@ fn run(args: CliArgs) -> i32 {
             },
             line: Vec::new(),
         }),
+        None if args.gdb_port.is_some() => {
+            let (writer, output) = gdb::console();
+            gdb_output = Some(output);
+            writer
+        }
         None => Box::new(io::stdout()),
     };
     let uart = Uart::new(serial, rx_queue.clone());
@@ -736,6 +771,17 @@ fn run(args: CliArgs) -> i32 {
     hart.regs.set(11, dtb_loaded_at.unwrap_or(0));
 
     let max_cycles: u64 = args.max_cycles.unwrap_or(DEFAULT_MAX_CYCLES);
+    if let Some(port) = args.gdb_port {
+        return gdb::run(
+            &mut hart,
+            &mut bus,
+            port,
+            max_cycles,
+            tohost_addr,
+            &EXIT_SIGNAL,
+            gdb_output.as_ref().unwrap(),
+        );
+    }
     let trace = std::env::var("RVSIM_TRACE").is_ok();
     let sbi_log = std::env::var("RVSIM_SBI_LOG").is_ok();
     let mut cycle_count: u64 = 0;

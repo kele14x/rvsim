@@ -566,6 +566,65 @@ BusyBox launch and existing Linux, storage, and rootfs smoke targets are
 unchanged. See [Known issues](KNOWN_ISSUES.md) for the resolved harness findings
 and their regression coverage.
 
+### GDB remote debugging
+
+Start the simulator paused at the ELF entry point:
+
+```bash
+cargo run -- program.elf --gdb 1234
+```
+
+In a separate terminal, use a RISC-V-capable GDB (for example `gdb-multiarch`):
+
+```text
+gdb-multiarch program.elf
+(gdb) target remote 127.0.0.1:1234
+(gdb) info registers
+(gdb) x/8i $pc
+(gdb) stepi
+(gdb) break *0x80000010
+(gdb) continue
+```
+
+`--gdb` accepts one decimal TCP port from 0 to 65535. Port 0 selects a free
+port, reported on stderr as `GDB listening on 127.0.0.1:<port>`. The listener
+binds **only to loopback** and accepts one connection; do not expose it through
+an untrusted port forward, because the debugger can change guest state.
+Without `--gdb`, execution is unchanged. Debugging cannot be combined with
+`--linux-smoke`, `--storage-smoke`, or `--rootfs-smoke`.
+
+The single-hart, all-stop target supports integer registers, PC, all 32 FP64
+registers and FCSR, RAM reads and writes (including binary writes), single-step
+and continue, and software/hardware execution breakpoints. Breakpoints are
+logical PC checks: they never patch guest code and accept 2- or 4-byte lengths.
+A single-step crosses a logical breakpoint. Guest `EBREAK`/`C.EBREAK` instead
+stops at that instruction without delivering a guest trap; change PC to skip
+it before resuming. GDB's Ctrl-C stops the guest without ending the simulator.
+
+Debug memory uses physical addresses in M-mode or Bare mode, and the current
+Sv32 mappings in S/U mode. It ignores guest access permissions, PMP and A/D
+bits without modifying page-table flags. All translated addresses must refer
+to RAM: MMIO access is rejected to avoid device side effects. Entire writes
+are checked before any byte changes. Transfers are limited to 2048 bytes per
+request; GDB splits larger transfers.
+
+Paused time does not advance CPU/device counters or consume `--max-cycles`.
+Serial output uses a bounded 64 KiB queue. If the host stops reading stdout,
+guest execution waits without dropping bytes; debugger commands and host
+signals remain responsive. Normal completion drains pending output for at
+most one second; an output error or expired drain is a failure. Kill and host
+signals do not wait for blocked serial output.
+
+`detach` closes the connection and runs normally to `tohost` completion or the
+cycle limit; `kill` ends the simulator successfully. An unexpected disconnect
+is an error. Host SIGINT/SIGTERM still exits and restores terminal settings
+and removes an ephemeral disk copy. `tohost` success/failure and cycle-limit
+exhaustion are reported to GDB as target exit packets. Watchpoints, multiple
+harts, reconnects, arbitrary CSR access and non-stop mode are not supported.
+`RVSIM_TRACE` and `RVSIM_SBI_LOG` apply only to the normal execution loop.
+`RVSIM_UART_TRACE` also works under GDB and writes synchronously to stderr;
+keep stderr drained when enabling it.
+
 ### Debug environment variables
 
 | Variable             | Effect                                                            |
